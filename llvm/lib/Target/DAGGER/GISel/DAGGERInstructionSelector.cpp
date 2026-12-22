@@ -204,9 +204,15 @@ void DAGGERInstructionSelector::setupMF(MachineFunction &MF,
           DescOrdinal[&I] = Ord++;
   }
   // Cursor pinned to lane 0 fiber 0 at every block entry (ruling 35);
-  // templates use delta 0 / absolute 0.0 and never move it.
-  for (MachineBasicBlock &MBB : MF)
-    emitSetf00(MBB, MBB.begin(), DebugLoc());
+  // templates use delta 0 / absolute 0.0 and never move it. The SETF
+  // lands after any phis (PHI instructions must lead the block; stage
+  // 4b keeps them for the allocator, ruling D6).
+  for (MachineBasicBlock &MBB : MF) {
+    auto It = MBB.begin();
+    while (It != MBB.end() && It->getOpcode() == TargetOpcode::G_PHI)
+      ++It;
+    emitSetf00(MBB, It, DebugLoc());
+  }
 }
 
 bool DAGGERInstructionSelector::select(MachineInstr &MI) {
@@ -288,24 +294,29 @@ bool DAGGERInstructionSelector::select(MachineInstr &MI) {
         ByPred[Pred].push_back({Dst, Src});
       }
     }
-    // The PHI destination's implicit def lives at the top of the PHI
-    // block (dominating all uses): a load of the temporary slot whose
-    // window result is discarded. Edge copies carry no implicit def.
+    // Edge copies store incoming values to per-PHI temporaries in the
+    // predecessor; the temporary-to-home copy lives at the top of the
+    // PHI block. Copying to the home in the predecessor would clobber
+    // the phi value on other outgoing edges (a loop latch's exit path
+    // must see the last iteration's phi value, not the next one's).
     for (MachineInstr *Phi : Phis) {
       Register Dst = Phi->getOperand(0).getReg();
       auto InsertIt = MBB.begin();
-      if (InsertIt != MBB.end() && InsertIt->getOpcode() == DAGGER::SETF)
+      while (InsertIt != MBB.end() &&
+             (InsertIt->getOpcode() == TargetOpcode::G_PHI ||
+              InsertIt->getOpcode() == DAGGER::SETF))
         ++InsertIt;
       Emitter BE(MF, SlotFI, MBB, InsertIt);
-      MachineInstrBuilder MIB = BuildMI(
-          MBB, InsertIt, DL,
-          MF.getSubtarget().getInstrInfo()->get(DAGGER::LOAD_SLOT));
-      MIB.addFrameIndex(PhiTempFI[Dst]).addImm(0);
       if (!BE.MRI.getRegClassOrNull(Dst))
         BE.MRI.setRegClass(Dst, BE.widthOf(Dst) > 64
                                         ? &DAGGER::GPR128RegClass
                                         : &DAGGER::GPR64RegClass);
-      MIB.addDef(Dst, RegState::Implicit);
+      BE.rawFI(DAGGER::LOAD_SLOT, PhiTempFI[Dst], {0});
+      BE.storeSlot(Dst, srcWindow(), 0, Emitter::Implicit::Def);
+      if (BE.widthOf(Dst) > 64) {
+        BE.rawFI(DAGGER::LOAD_SLOT, PhiTempFI[Dst], {8});
+        BE.storeSlot(Dst, srcWindow(), 8, Emitter::Implicit::None);
+      }
     }
     for (auto &KV : ByPred) {
       MachineBasicBlock *Pred = KV.first;
@@ -328,16 +339,6 @@ bool DAGGERInstructionSelector::select(MachineInstr &MI) {
           PE.loadSlot(Pair.second, 8);
           PE.rawFI(DAGGER::STORE_SLOT, PhiTempFI[Pair.first],
                    {8, srcWindow()});
-        }
-      }
-      for (auto &Pair : KV.second) {
-        PE.rawFI(DAGGER::LOAD_SLOT, PhiTempFI[Pair.first], {0});
-        PE.storeSlot(Pair.first, srcWindow(), 0,
-                     Emitter::Implicit::None);
-        if (PE.widthOf(Pair.first) > 64) {
-          PE.rawFI(DAGGER::LOAD_SLOT, PhiTempFI[Pair.first], {8});
-          PE.storeSlot(Pair.first, srcWindow(), 8,
-                       Emitter::Implicit::None);
         }
       }
     }
@@ -1102,12 +1103,16 @@ bool DAGGERInstructionSelector::select(MachineInstr &MI) {
 }
 
 //===----------------------------------------------------------------------===//
-// Phase 4 stage 4a virtualization: decompose eligible generic operations
-// into virtual DAGGER pseudos (VOP, DAGGERAlloc.h). Canonical-form
-// maintenance (mask/sign-extend) becomes explicit virtual nodes so the
-// allocator sees the true DAG; barrier operations return false and keep
-// skeleton templates, bounding allocation segments (block-entry state is
-// skeleton state: values arrive from and leave to frame slots).
+// Phase 4 stage 4a/4b virtualization: decompose eligible generic
+// operations into virtual DAGGER pseudos (VOP, DAGGERAlloc.h; phis as PHI).
+// Canonical-form maintenance (mask/sign-extend) becomes explicit virtual
+// nodes so the allocator sees the true DAG. Stage 4b also virtualizes
+// phis (republish-at-join, ruling D6), conditional/indirect branches
+// (condition/target read from allocator placement), and ABI capture /
+// publish of mailbox and stack slots (allocator-sequenced export burst,
+// ruling 36). Remaining barrier operations return false and keep
+// skeleton templates, bounding allocation segments; values crossing a
+// barrier the allocator cannot keep in a hand memory-home in frame slots.
 //===----------------------------------------------------------------------===//
 
 bool DAGGERInstructionSelector::tryVirtualize(MachineInstr &MI) {
@@ -1677,6 +1682,139 @@ bool DAGGERInstructionSelector::tryVirtualize(MachineInstr &MI) {
   }
   case TargetOpcode::G_PREFETCH:
     return true; // hint dropped, no segment split
+  case TargetOpcode::G_PHI: {
+    // Stage 4b: phi as generic PHI pseudo; allocator republishes incoming
+    // values to the agreed hand in each predecessor (ruling D6). A wide
+    // phi anywhere in the block keeps the whole parallel-copy template.
+    for (MachineInstr &I : MBB)
+      if (I.getOpcode() == TargetOpcode::G_PHI &&
+          widthOf(I.getOperand(0).getReg()) > 64)
+        return false;
+    if (HandledPHIs.count(&MI))
+      return false; // template already handled this block's phis
+    ensure(reg(0));
+    MachineInstrBuilder MIB = BuildMI(
+        MBB, It, DL, MF.getSubtarget().getInstrInfo()->get(TargetOpcode::PHI));
+    MIB.addDef(reg(0));
+    for (unsigned I = 1, N = MI.getNumOperands(); I + 1 < N; I += 2) {
+      ensure(MI.getOperand(I).getReg());
+      MIB.addUse(MI.getOperand(I).getReg());
+      MIB.addMBB(MI.getOperand(I + 1).getMBB());
+    }
+    return true;
+  }
+  case TargetOpcode::G_BRCOND: {
+    MachineBasicBlock *TrueBB = MI.getOperand(1).getMBB();
+    MachineBasicBlock *FalseBB = nullptr;
+    for (MachineBasicBlock *Succ : MBB.successors())
+      if (Succ != TrueBB)
+        FalseBB = Succ;
+    if (!FalseBB || FalseBB == TrueBB)
+      return false;
+    ensure(reg(0));
+    MachineInstrBuilder MIB = BuildMI(
+        MBB, It, DL, MF.getSubtarget().getInstrInfo()->get(DAGGER::VOP));
+    MIB.addImm(VK_BRCOND).addImm(0).addImm(0);
+    MIB.addUse(reg(0));
+    MIB.addMBB(TrueBB);
+    MIB.addMBB(FalseBB);
+    return true;
+  }
+  case TargetOpcode::G_BRINDIRECT:
+    vop(VK_BRIND, 0, 0, Register(), {reg(0)});
+    return true;
+  case DAGGER::CAPTURE_MAILBOX:
+  case DAGGER::CAPTURE_STACK: {
+    // Capture-to-hands (stage 4b): one capture node per ABI slot, part
+    // extraction as virtual shift/sext nodes. Wide parts (s128 halves,
+    // addend != 0) keep the skeleton template.
+    for (unsigned I = 1, N = MI.getNumOperands(); I < N; I += 5) {
+      Register PartReg = MI.getOperand(I).getReg();
+      unsigned Addend = MI.getOperand(I + 4).getImm();
+      if (widthOf(PartReg) > 64 || Addend != 0)
+        return false;
+    }
+    Register SlotVal = tmp();
+    if (Opcode == DAGGER::CAPTURE_MAILBOX)
+      vop(VK_CAPTURE,
+          MI.getOperand(0).getImm() | VFlagChainable, 0,
+          SlotVal, {});
+    else
+      vop(VK_CAPTURE_STACK, MI.getOperand(0).getImm(), 0, SlotVal, {});
+    for (unsigned I = 1, N = MI.getNumOperands(); I < N; I += 5) {
+      Register PartReg = MI.getOperand(I).getReg();
+      unsigned ByteOff = MI.getOperand(I + 1).getImm();
+      unsigned Width = MI.getOperand(I + 2).getImm();
+      int Kind = MI.getOperand(I + 3).getImm();
+      Register V = SlotVal;
+      if (ByteOff) {
+        Register T = tmp();
+        vRi(DAGGER::SRLI48, T, V, ByteOff * 8);
+        V = T;
+      }
+      if (Kind == 1)
+        V = sextCanon(V, 32);
+      else if (Kind != 2)
+        V = sextCanon(V, Width);
+      vop(VK_COPY, 0, 0, PartReg, {V});
+    }
+    return true;
+  }
+  case DAGGER::PUBLISH_MAILBOX:
+  case DAGGER::PUBLISH_STACK: {
+    // Publish from allocator placement (stage 4b): part packing as
+    // virtual mask/shift/or nodes, one publish node per ABI slot; the
+    // allocator sequences mailbox publishes descending (ruling 36).
+    for (unsigned I = 1, N = MI.getNumOperands(); I < N; I += 5) {
+      Register PartReg = MI.getOperand(I).getReg();
+      unsigned Addend = MI.getOperand(I + 4).getImm();
+      if (widthOf(PartReg) > 64 || Addend != 0)
+        return false;
+    }
+    bool Mailbox = Opcode == DAGGER::PUBLISH_MAILBOX;
+    unsigned NumParts = (MI.getNumOperands() - 1) / 5;
+    Register Val;
+    if (NumParts == 1) {
+      Register PartReg = MI.getOperand(1).getReg();
+      unsigned ByteOff = MI.getOperand(2).getImm();
+      unsigned Width = MI.getOperand(3).getImm();
+      int Kind = MI.getOperand(4).getImm();
+      Val = PartReg;
+      if (Kind == 3)
+        Val = maskCanon(Val, Width);
+      else if (Kind == 1)
+        Val = maskCanon(Val, 32);
+      if (ByteOff) {
+        Register T = tmp();
+        vRi(DAGGER::SLLI48, T, Val, ByteOff * 8);
+        Val = T;
+      }
+    } else {
+      Val = tmp();
+      vop(VK_LI, 0, 0, Val, {});
+      for (unsigned I = 1, N = MI.getNumOperands(); I < N; I += 5) {
+        Register PartReg = MI.getOperand(I).getReg();
+        unsigned ByteOff = MI.getOperand(I + 1).getImm();
+        unsigned Width = MI.getOperand(I + 2).getImm();
+        Register Part = maskCanon(PartReg, Width);
+        if (ByteOff) {
+          Register T = tmp();
+          vRi(DAGGER::SLLI48, T, Part, ByteOff * 8);
+          Part = T;
+        }
+        Register N2 = tmp();
+        vop(VK_BINOP, int64_t(DAGGER::OR48) | VFlagChainable, 0, N2,
+            {Val, Part});
+        Val = N2;
+      }
+    }
+    if (Mailbox)
+      vop(VK_PUBLISH, MI.getOperand(0).getImm(), 0, Register(), {Val});
+    else
+      vop(VK_PUBLISH_STACK, MI.getOperand(0).getImm(), 0, Register(),
+          {Val});
+    return true;
+  }
   default:
     return false;
   }

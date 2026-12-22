@@ -245,6 +245,45 @@ bool llvm::expandDAGGERFramePseudo(MachineBasicBlock::iterator II) {
     emit(MBB, II, DL, DAGGER::ADD48, {Abs, Dst, Back, SrcSp});
     break;
   }
+  case DAGGER::LOAD_INCOMING2: {
+    // Fiber-safe incoming stack slot load (stage 4b capture): frame
+    // address into HAND h3 at absolute placement, descriptor, phase.
+    int64_t Off = static_cast<int64_t>(MF.getFrameInfo().getStackSize()) +
+                  MI.getOperand(1).getImm();
+    int64_t Abs = MI.getOperand(2).getImm();
+    if (Off >= -64 && Off <= 63)
+      emit(MBB, II, DL, DAGGER::ADDI32, {0, dstHand(3), SrcSp, Off});
+    else if (Off >= -32768 && Off <= 32767)
+      emit(MBB, II, DL, DAGGER::ADDI48, {Abs, dstHand(3), SrcSp, Off});
+    else {
+      emitLiHand3(MBB, II, DL, Abs, Off);
+      emit(MBB, II, DL, DAGGER::ADD48,
+           {Abs, dstHand(3), srcHand(3, 0), SrcSp});
+    }
+    emitLoadDesc(MBB, II, DL, 8, 0);
+    emitPhase(MBB, II, DL, 13, srcHand(3, 0));
+    break;
+  }
+  case DAGGER::STORE_OUTGOING2: {
+    // Fiber-safe outgoing stack slot store (stage 4b publish):
+    // descriptor, data phase, frame address into HAND h3, address phase.
+    int64_t Off = MI.getOperand(1).getImm();
+    int64_t Src = MI.getOperand(2).getImm();
+    int64_t Abs = MI.getOperand(3).getImm();
+    emitStoreDesc(MBB, II, DL, 8);
+    emit(MBB, II, DL, DAGGER::ADDI32, {0, dstHand(15), Src, 0});
+    if (Off >= -64 && Off <= 63)
+      emit(MBB, II, DL, DAGGER::ADDI32, {0, dstHand(3), SrcSp, Off});
+    else if (Off >= -32768 && Off <= 32767)
+      emit(MBB, II, DL, DAGGER::ADDI48, {Abs, dstHand(3), SrcSp, Off});
+    else {
+      emitLiHand3(MBB, II, DL, Abs, Off);
+      emit(MBB, II, DL, DAGGER::ADD48,
+           {Abs, dstHand(3), srcHand(3, 0), SrcSp});
+    }
+    emitPhase(MBB, II, DL, 14, srcHand(3, 0));
+    break;
+  }
   default:
     llvm_unreachable("DAGGER: unexpected frame pseudo in eliminateFrameIndex");
   }

@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// Phase 4 stage 4a (docs/design/phase4-allocation.md sections 2-3, 7.1):
+// Phase 4 stages 4a-4b (docs/design/phase4-allocation.md sections 2-4, 7.1):
 // the selector emits virtual DAGGER pseudos (VOP) carrying operation +
 // virtual operands + chain-affinity/descriptor-ordinal constraints, and
 // the allocator machine pass assigns fiber/hand/sequence and encodes
@@ -26,6 +26,16 @@
 //   LOAD:  aux = bytes | kind<<8 | descriptor ordinal<<16.
 //   STORE: aux = bytes | descriptor ordinal<<16.
 //   RDSPEC: aux = packed special source operand (SP/LR).
+//   CAPTURE/PUBLISH: aux = mailbox slot | flags (ABI v1, ruling 36;
+//     capture reads h0.slot, publish writes h0; allocator sequences the
+//     descending publish burst and captures before any publish, 4b).
+//   CAPTURE_STACK/PUBLISH_STACK: aux = byte offset in the incoming /
+//     outgoing stack area; atomic descriptor actions like slot accesses.
+//   BRCOND: src = condition, extra operands = true/false blocks.
+//   BRIND: src = target address.
+// Phi nodes travel as generic PHI pseudos (destination def, then incoming
+// (register, predecessor block) pairs); the allocator republishes each
+// incoming value to the phi's agreed hand in the predecessor (D6).
 // Descriptor ordinals are per-function, assigned by the selector in
 // program order; phases bind by ordinal (section 5.1), so relative
 // descriptor/phase order is semantics the allocator must preserve.
@@ -58,23 +68,39 @@ enum VOpKind : int64_t {
   VK_SEL = 10,    // dst, cond, true, false
   VK_LOAD = 11,   // dst, addr; descriptor node + address phase node
   VK_STORE = 12,  // addr, val; descriptor node + address/data phase nodes
+  VK_CAPTURE = 13,       // dst; aux = mailbox slot
+  VK_PUBLISH = 14,       // src; aux = mailbox slot
+  VK_CAPTURE_STACK = 15, // dst; aux = incoming stack byte offset
+  VK_PUBLISH_STACK = 16, // src; aux = outgoing stack byte offset
+  VK_BRCOND = 17,        // cond; extras = true block, false block
+  VK_BRIND = 18,         // target
 };
 
 inline constexpr int64_t VFlagVarLatency = 1 << 16;
 inline constexpr int64_t VFlagChainable = 1 << 17;
 
-inline bool vopHasDst(int64_t Kind) { return Kind != VK_STORE; }
+inline bool vopHasDst(int64_t Kind) {
+  return Kind != VK_STORE && Kind != VK_PUBLISH &&
+         Kind != VK_PUBLISH_STACK && Kind != VK_BRCOND &&
+         Kind != VK_BRIND;
+}
 inline unsigned vopNumSrcs(int64_t Kind) {
   switch (Kind) {
   case VK_LI:
   case VK_LIADDR:
   case VK_FRAMEADDR:
   case VK_RDSPEC:
+  case VK_CAPTURE:
+  case VK_CAPTURE_STACK:
     return 0;
   case VK_COPY:
   case VK_RIOP:
   case VK_FP_UNOP:
   case VK_LOAD:
+  case VK_PUBLISH:
+  case VK_PUBLISH_STACK:
+  case VK_BRCOND:
+  case VK_BRIND:
     return 1;
   case VK_BINOP:
   case VK_FP_BINOP:
@@ -88,8 +114,8 @@ inline unsigned vopNumSrcs(int64_t Kind) {
 }
 
 // -dagger-alloc=off|on|block|function|full (off = permanent memory-home
-// baseline, ruling D2; the other spellings enable stage-4a allocation,
-// whose layered fallback is value -> block in 4a).
+// baseline, ruling D2; the other spellings enable stage-4b allocation,
+// whose layered fallback is value -> block -> function).
 bool allocEnabled();
 bool allocStatsEnabled();
 // 0 = none, 1 = corrupt one encoded distance, 2 = corrupt phase order.

@@ -139,6 +139,7 @@ def VOP : DAGGERPseudo<(outs), (ins variable_ops), "vop"> {
   let mayStore = 1;
 }
 
+
 // Fiber-safe frame pseudos for allocator emission: unlike LOAD_SLOT /
 // STORE_SLOT (skeleton templates, cursor pinned to fiber 0), these never
 // write a fiber register, so allocated chain values survive them.
@@ -162,3 +163,21 @@ def STORE_SLOT2 : DAGGERPseudo<(outs),
 def ADDR_SLOT_DST : DAGGERPseudo<(outs),
     (ins i64imm:$fi, i64imm:$addend, i64imm:$abs, i64imm:$dst),
     "addr_slot_dst">;
+
+// Fiber-safe incoming/outgoing stack slot accesses for allocator
+// capture/publish of stack argument slots (stage 4b): like LOAD_SLOT2 /
+// STORE_SLOT2, frame address goes to HAND h3, never a fiber register.
+// LOAD_INCOMING2: fi (dummy), byte offset from SP_entry, cursor fiber;
+// result in the load-result window. STORE_OUTGOING2: fi (dummy), byte
+// offset from SP, packed source, source fiber.
+def LOAD_INCOMING2 : DAGGERPseudo<(outs),
+    (ins i64imm:$fi, i64imm:$off, i64imm:$abs, variable_ops),
+    "load_incoming2"> {
+  let mayLoad = 1;
+}
+def STORE_OUTGOING2 : DAGGERPseudo<(outs),
+    (ins i64imm:$fi, i64imm:$off, i64imm:$src, i64imm:$abs,
+         variable_ops),
+    "store_outgoing2"> {
+  let mayStore = 1;
+}
