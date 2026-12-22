@@ -225,6 +225,7 @@ struct Stats {
   long StaPads = 0, StaPadAmount = 0, LdaPads = 0, LdaPadAmount = 0;
   long CondLoadPads = 0, PhaseRelaxSkipped = 0;
   long DowngradeNoProof = 0, DowngradeDep = 0, DowngradeCallGap = 0;
+  long AlignedGuaranteed = 0, AlignedChained = 0; // section 6.3 attack 2
   long DowngradeLink = 0, DowngradeVolatile = 0, DowngradeClass = 0;
   long ContractCheckerRejected = 0;
   // Stage 4d multi-lane statistics. Cut/imbalance/load are scaled
@@ -465,6 +466,7 @@ struct MemOp {
   // Downgrade reason (census, section 6.3): 0 proved, 1 volatile,
   // 2 call/gap, 3 no-proof, 4 link/head, 5 dep overflow, 6 class.
   int Reason = 0;
+  bool Aligned = false; // aligned producer-set proof (attack 2)
   SmallVector<int, 8> Walk; // chained visited store MemOp indices
   bool Reuse = false;
   int ReuseOff = 0, ReusePred = -1;
@@ -6032,6 +6034,246 @@ void Allocator::analyzeContract(
             return true;
         return false;
       };
+
+      // Aligned producer-set proof (section 6.3 attack 2,
+      // lsq-hands.md MemoryPhi alignment): the encoding names a
+      // position, not an instruction, so a set of covering stores
+      // proves guaranteed mode when every path's last may-alias
+      // store is in the set and every member sits at the same STA
+      // distance from the load (join branches), or the loop-carried
+      // member sits at the per-iteration aligned distance with a
+      // preheader member aligned for the first iteration. The same
+      // set proves chained mode without dep alignment when every
+      // member is in the load's alias class: frontier[k] then
+      // snapshots a covering member and the walk stops at full
+      // coverage. Misaligned sets downgrade (directed negative
+      // test). Path checks are exact CFG reachability avoiding
+      // candidate positions.
+      struct Pos { MachineBasicBlock *B; int Seg; int Ord; };
+      auto posOf = [&](const MemOp &M) {
+        return Pos{blockOf(M), M.Seg, M.Ordinal};
+      };
+      auto posBefore = [&](const Pos &A, const Pos &B) {
+        // Same-block program order (segments are ordered in block).
+        return A.B == B.B &&
+               (A.Seg < B.Seg || (A.Seg == B.Seg && A.Ord < B.Ord));
+      };
+      std::function<bool(const Pos &, const std::set<int> &)> pathAvoiding =
+          [&](const Pos &From, const std::set<int> &Cands) {
+            Pos LoadPos = posOf(L);
+            auto candBetween = [&](MachineBasicBlock *B,
+                                   const Pos *After,
+                                   const Pos *Before) {
+              for (int Ci : Cands) {
+                Pos CP = posOf(MemOps[Ci]);
+                if (CP.B != B)
+                  continue;
+                if (After && !posBefore(*After, CP))
+                  continue;
+                if (Before && !posBefore(CP, *Before))
+                  continue;
+                return true;
+              }
+              return false;
+            };
+            if (From.B == LoadPos.B && posBefore(From, LoadPos))
+              return !candBetween(From.B, &From, &LoadPos);
+            // Exit the start block past From, then BFS blocks. A
+            // block containing a candidate blocks through-paths
+            // (block order is linear); the load block reaches the
+            // load iff no candidate precedes it there.
+            if (candBetween(From.B, &From, nullptr))
+              return false;
+            std::set<MachineBasicBlock *> Seen;
+            SmallVector<MachineBasicBlock *, 16> Work;
+            for (auto *Succ : From.B->successors())
+              Work.push_back(Succ);
+            while (!Work.empty()) {
+              MachineBasicBlock *B = Work.pop_back_val();
+              if (!Seen.insert(B).second)
+                continue;
+              if (B == LoadPos.B) {
+                if (!candBetween(B, nullptr, &LoadPos))
+                  return true;
+                continue;
+              }
+              if (candBetween(B, nullptr, nullptr))
+                continue;
+              for (auto *Succ : B->successors())
+                Work.push_back(Succ);
+            }
+            return false;
+          };
+      auto alignedSetOk = [&](const std::set<int> &Cands) {
+        // Every entry path passes a candidate, and no non-candidate
+        // may-alias store or accessible gap store can be the last
+        // producer on any path.
+        Pos Entry{&MF.front(), -1, -1};
+        if (pathAvoiding(Entry, Cands))
+          return false;
+        for (int I = 0, E = MemOps.size(); I < E; ++I) {
+          MemOp &S = MemOps[I];
+          if (S.IsLoad || Cands.count(I) || !mayAliasMem(S, L))
+            continue;
+          if (pathAvoiding(posOf(S), Cands))
+            return false;
+        }
+        if (Accessible)
+          for (auto &G : Gaps) {
+            if (!G.MayStore)
+              continue;
+            Pos GP{G.Block, G.Seg, G.Pos == 0 ? -1 : INT_MAX};
+            if (pathAvoiding(GP, Cands))
+              return false;
+          }
+        return true;
+      };
+      SmallVector<int, 8> CoverCands;
+      for (int I = 0, E = MemOps.size(); I < E; ++I) {
+        MemOp &P = MemOps[I];
+        if (!P.IsLoad && !P.Volatile && coversAll(P, L) &&
+            !FallbackBlocks.count(blockOf(P)))
+          CoverCands.push_back(I);
+      }
+      // Guaranteed, join shape: same-region candidates grouped by
+      // dep; a group whose members align proves the mode.
+      auto tryAlignedGuaranteed = [&]() -> bool {
+        std::map<int, std::set<int>> ByDep;
+        for (int Ci : CoverCands) {
+          MemOp &P = MemOps[Ci];
+          if (P.StaBase < 0 || P.StaBase != L.StaBase)
+            continue;
+          int Dep = (L.StaOff - 1) - P.StaOff;
+          if (Dep >= 0 && Dep <= 63)
+            ByDep[Dep].insert(Ci);
+        }
+        for (auto &KV : ByDep) {
+          if (KV.second.size() < 2)
+            continue; // single producer is the existing proof
+          if (!alignedSetOk(KV.second))
+            continue;
+          L.Mode = 2;
+          L.Dep = KV.first;
+          L.Producer = *KV.second.begin();
+          L.Aligned = true;
+          St.AlignedGuaranteed++;
+          return true;
+        }
+        // Guaranteed, loop-carried shape: load dominates the loop
+        // store (producer is the previous iteration's instance),
+        // per-iteration STA count invariant, preheader producer
+        // aligned at the same dep for the first iteration.
+        for (int Ci : CoverCands) {
+          MemOp &P = MemOps[Ci];
+          if (P.StaBase < 0 || P.StaBase != L.StaBase)
+            continue;
+          // Load before store on every iteration.
+          bool LoadFirst = posBefore(posOf(L), posOf(P)) ||
+                           (blockOf(L) != blockOf(P) &&
+                            Dom[blockOf(P)].count(blockOf(L)));
+          if (!LoadFirst)
+            continue;
+          for (LoopInfo &Loop : Loops) {
+            if (!Loop.Blocks.count(blockOf(L)) ||
+                !Loop.Blocks.count(blockOf(P)))
+              continue;
+            if (LoopDepth[blockOf(L)] != Loop.Depth ||
+                LoopDepth[blockOf(P)] != Loop.Depth)
+              continue;
+            auto HIt = BlockEntry.find(Loop.Header);
+            if (HIt == BlockEntry.end() ||
+                HIt->second.first != L.StaBase)
+              continue;
+            int T = -1;
+            bool TInv = true;
+            for (MachineBasicBlock *Latch : Loop.Latches) {
+              auto It = BlockExit.find(Latch);
+              if (It == BlockExit.end() ||
+                  It->second.first != L.StaBase)
+                TInv = false;
+              else if (T < 0)
+                T = It->second.second;
+              else if (It->second.second != T)
+                TInv = false;
+            }
+            if (!TInv || T <= 0)
+              continue;
+            int Dep = T + L.StaOff - 1 - P.StaOff;
+            if (Dep < 0 || Dep > 63)
+              continue;
+            for (int Pi : CoverCands) {
+              MemOp &P0 = MemOps[Pi];
+              if (Pi == Ci || Loop.Blocks.count(blockOf(P0)))
+                continue;
+              if (!Dom[Loop.Header].count(blockOf(P0)))
+                continue;
+              // Preheader producer in the header's immediate
+              // predecessor block, exit offset in its own region.
+              bool ImmPred = false;
+              for (auto *Pred : Loop.Header->predecessors())
+                if (Pred == blockOf(P0) && !Loop.Blocks.count(Pred))
+                  ImmPred = true;
+              if (!ImmPred || P0.StaBase < 0)
+                continue;
+              auto EIt = BlockExit.find(blockOf(P0));
+              if (EIt == BlockExit.end() ||
+                  EIt->second.first != P0.StaBase)
+                continue;
+              int DepFirst =
+                  (EIt->second.second - P0.StaOff - 1) + L.StaOff;
+              if (DepFirst != Dep)
+                continue;
+              std::set<int> Cands{Ci, Pi};
+              if (!alignedSetOk(Cands))
+                continue;
+              L.Mode = 2;
+              L.Dep = Dep;
+              L.Producer = Ci;
+              L.Aligned = true;
+              St.AlignedGuaranteed++;
+              return true;
+            }
+          }
+        }
+        return false;
+      };
+      // Chained, aligned-set shape: dep alignment not required;
+      // frontier[k] must snapshot a covering member.
+      auto tryAlignedChained = [&]() -> bool {
+        int K = L.Class;
+        if (K <= 0 || gapStorePrecede())
+          return false;
+        std::set<int> Cands;
+        for (int Ci : CoverCands) {
+          MemOp &P = MemOps[Ci];
+          if (P.Class != K)
+            continue;
+          if (mayPrecede(P, L) || blockOf(P) == blockOf(L))
+            Cands.insert(Ci);
+        }
+        if (Cands.empty())
+          return false;
+        // No class-0 may-alias store may precede (dual-walk head
+        // would be unproved), and no non-member class-k store may
+        // be the frontier snapshot on any path.
+        for (int I = 0, E = MemOps.size(); I < E; ++I) {
+          MemOp &S = MemOps[I];
+          if (S.IsLoad || Cands.count(I))
+            continue;
+          if (S.Class == 0 && mayPrecede(S, L) && mayAliasMem(S, L))
+            return false;
+          if (S.Class == K && pathAvoiding(posOf(S), Cands))
+            return false;
+        }
+        if (!alignedSetOk(Cands))
+          return false;
+        L.Mode = 3;
+        L.Dep = K;
+        L.Walk.assign(Cands.begin(), Cands.end());
+        L.Aligned = true;
+        St.AlignedChained++;
+        return true;
+      };
       // Guaranteed: sole producer per byte, dep encodable.
       int BestProd = -1, BestDep = INT_MAX;
       bool DepOverflow = false;
@@ -6103,6 +6345,8 @@ void Allocator::analyzeContract(
         L.Producer = BestProd;
         continue;
       }
+      if (tryAlignedGuaranteed())
+        continue;
       // None: no in-function store can produce the bytes.
       bool NoneOk = !gapClobberPrecede();
       if (NoneOk)
@@ -6243,6 +6487,8 @@ void Allocator::analyzeContract(
         L.Walk = Walk;
         continue;
       }
+      if (tryAlignedChained())
+        continue;
       // Unknown floor, with downgrade reason accounting.
       if (DepOverflow) {
         St.DowngradeDep++;
@@ -6302,7 +6548,7 @@ void Allocator::analyzeContract(
         St.ContractCheckerRejected++;
       }
     }
-    if (M.IsLoad && M.Mode == 2) {
+    if (M.IsLoad && M.Mode == 2 && !M.Aligned) {
       MemOp &P = MemOps[M.Producer];
       if (P.StaBase != M.StaBase || (M.StaOff - 1) - P.StaOff != M.Dep) {
         M.Mode = 1;
@@ -6311,7 +6557,7 @@ void Allocator::analyzeContract(
         St.ContractCheckerRejected++;
       }
     }
-    if (M.IsLoad && M.Mode == 3) {
+    if (M.IsLoad && M.Mode == 3 && !M.Aligned) {
       for (int W : M.Walk)
         if (MemOps[W].StaBase != M.StaBase) {
           M.Mode = 1;
@@ -6334,13 +6580,14 @@ void Allocator::analyzeContract(
     N.ReuseOffset = M.ReuseOff;
     N.ReusePred = M.ReusePred >= 0 ? MemOps[M.ReusePred].Node : -1;
     N.ProducerNode =
-        M.Producer >= 0 && MemOps[M.Producer].Seg == M.Seg
+        !M.Aligned && M.Producer >= 0 && MemOps[M.Producer].Seg == M.Seg
             ? MemOps[M.Producer].Node
             : -1;
     N.WalkNodes.clear();
-    for (int W : M.Walk)
-      if (MemOps[W].Seg == M.Seg)
-        N.WalkNodes.push_back(MemOps[W].Node);
+    if (!M.Aligned)
+      for (int W : M.Walk)
+        if (MemOps[W].Seg == M.Seg)
+          N.WalkNodes.push_back(MemOps[W].Node);
     N.WalkLen = int(M.Walk.size());
   }
 
@@ -9036,6 +9283,8 @@ bool DAGGERAllocPass::runOnMachineFunction(MachineFunction &MF) {
              << " downgrade_link=" << St.DowngradeLink
              << " downgrade_volatile=" << St.DowngradeVolatile
              << " downgrade_class=" << St.DowngradeClass
+             << " aligned_guaranteed=" << St.AlignedGuaranteed
+             << " aligned_chained=" << St.AlignedChained
              << " segments_multi=" << St.SegmentsMulti
              << " segments_declined=" << St.SegmentsDeclined
              << " lane_fallback=" << St.LaneFallback
