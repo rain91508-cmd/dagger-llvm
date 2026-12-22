@@ -12,8 +12,12 @@
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/Register.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
 
 namespace llvm {
+
+class MachineInstr;
+class MDNode;
 
 class DAGGERMachineFunctionInfo : public MachineFunctionInfo {
   // Function contains a call: LR must be saved/restored (ABI v1).
@@ -36,7 +40,47 @@ class DAGGERMachineFunctionInfo : public MachineFunctionInfo {
   // fallback values (block-entry state is skeleton state in stage 4a).
   DenseMap<Register, int> SlotFI;
 
+  // Section 6.3 attack 3: formal-argument capture identity. Maps a
+  // CAPTURE_MAILBOX/CAPTURE_STACK pseudo emitted for a formal argument
+  // to (argument index | noalias<<16); call-return captures are
+  // absent, so the selector can tag only formal captures in VOP aux.
+  DenseMap<const MachineInstr *, int> FormalCapture;
+  // Alias-scope and TBAA tag tables: selector assigns small ids
+  // (1..15, 0 = none/overflow) encoded in load/store VOP aux; the
+  // allocator resolves TBAA ids back to metadata nodes here.
+  SmallVector<const MDNode *, 16> ScopeNodes;
+  SmallVector<const MDNode *, 16> TbaaNodes;
+
 public:
+  void setFormalCapture(const MachineInstr *MI, int Arg, bool NoAlias) {
+    FormalCapture[MI] = Arg | (NoAlias ? 1 << 16 : 0);
+  }
+  int getFormalCapture(const MachineInstr *MI) const {
+    auto It = FormalCapture.find(MI);
+    return It == FormalCapture.end() ? -1 : It->second;
+  }
+  int scopeId(const MDNode *N) {
+    for (unsigned I = 0, E = ScopeNodes.size(); I < E; ++I)
+      if (ScopeNodes[I] == N)
+        return int(I) + 1;
+    if (ScopeNodes.size() >= 15)
+      return 0;
+    ScopeNodes.push_back(N);
+    return int(ScopeNodes.size());
+  }
+  int tbaaId(const MDNode *N) {
+    for (unsigned I = 0, E = TbaaNodes.size(); I < E; ++I)
+      if (TbaaNodes[I] == N)
+        return int(I) + 1;
+    if (TbaaNodes.size() >= 15)
+      return 0;
+    TbaaNodes.push_back(N);
+    return int(TbaaNodes.size());
+  }
+  const MDNode *tbaaNode(int Id) const {
+    return Id >= 1 && Id <= int(TbaaNodes.size()) ? TbaaNodes[Id - 1]
+                                                  : nullptr;
+  }
   void setSlotFI(Register R, int FI) { SlotFI[R] = FI; }
   int getSlotFI(Register R) const {
     auto It = SlotFI.find(R);

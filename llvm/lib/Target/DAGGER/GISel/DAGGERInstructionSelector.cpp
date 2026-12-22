@@ -34,6 +34,7 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/InstrTypes.h"
+#include "llvm/IR/Metadata.h"
 #include <functional>
 
 using namespace llvm;
@@ -1169,6 +1170,25 @@ bool DAGGERInstructionSelector::tryVirtualize(MachineInstr &MI) {
   auto vRi = [&](unsigned Op48, Register Dst, Register Src, int64_t Imm) {
     vop(VK_RIOP, int64_t(Op48) | VFlagChainable, Imm, Dst, {Src});
   };
+  // Alias metadata carriage (section 6.3 attack 3): single-scope
+  // alias.scope/noalias lists and the TBAA access tag encode as small
+  // ids in load/store aux (DAGGERAlloc.h packing). Multi-scope lists
+  // encode 0: no claim is made from metadata we do not model exactly.
+  auto aaBits = [&](const MachineMemOperand &MMO) -> int64_t {
+    auto *Info = MF.getInfo<DAGGERMachineFunctionInfo>();
+    AAMDNodes AA = MMO.getAAInfo();
+    auto singleScope = [&](MDNode *List) -> int {
+      if (!List || List->getNumOperands() != 1)
+        return 0;
+      auto *Scope = dyn_cast<MDNode>(List->getOperand(0));
+      return Scope ? Info->scopeId(Scope) : 0;
+    };
+    int64_t Bits = int64_t(singleScope(AA.Scope)) << 40;
+    Bits |= int64_t(singleScope(AA.NoAlias)) << 48;
+    if (AA.TBAA)
+      Bits |= int64_t(Info->tbaaId(AA.TBAA)) << 56;
+    return Bits;
+  };
   // Canonical-form helpers as virtual nodes; return the resulting value.
   std::function<Register(Register, unsigned, bool)> norm =
       [&](Register Src, unsigned Width, bool Sign) -> Register {
@@ -1652,7 +1672,7 @@ bool DAGGERInstructionSelector::tryVirtualize(MachineInstr &MI) {
     if (MMO.isAtomic())
       return false;
     unsigned Bytes = MMO.getSize().getValue();
-    if (Bytes > 8)
+    if (Bytes > 8 || DescOrdinal[&MI] >= (1u << 24))
       return false;
     int Kind = Opcode == TargetOpcode::G_SEXTLOAD ? 0 : Bytes < 8 ? 1 : 0;
     // Volatile / non-zero address space: contract barrier (stage 4c
@@ -1662,7 +1682,7 @@ bool DAGGERInstructionSelector::tryVirtualize(MachineInstr &MI) {
     Register T = tmp();
     vop(VK_LOAD,
         int64_t(Bytes) | (int64_t(Kind) << 8) |
-            (int64_t(DescOrdinal[&MI]) << 16) | Barrier,
+            (int64_t(DescOrdinal[&MI]) << 16) | aaBits(MMO) | Barrier,
         0, T, {reg(1)});
     if (Opcode != TargetOpcode::G_SEXTLOAD && widthOf(reg(0)) < 64)
       finish(reg(0), T, widthOf(reg(0)));
@@ -1677,14 +1697,15 @@ bool DAGGERInstructionSelector::tryVirtualize(MachineInstr &MI) {
     if (MMO.isAtomic())
       return false;
     unsigned Bytes = MMO.getSize().getValue();
-    if (Bytes > 8)
+    if (Bytes > 8 || DescOrdinal[&MI] >= (1u << 24))
       return false;
     int64_t Barrier =
         (MMO.isVolatile() || MMO.getAddrSpace() != 0) ? (int64_t(1) << 60) : 0;
     // G_STORE operands: value, address.
     vop(VK_STORE,
-        int64_t(Bytes) | (int64_t(DescOrdinal[&MI]) << 16) | Barrier, 0,
-        Register(), {reg(1), reg(0)});
+        int64_t(Bytes) | (int64_t(DescOrdinal[&MI]) << 16) | aaBits(MMO) |
+            Barrier,
+        0, Register(), {reg(1), reg(0)});
     return true;
   }
   case TargetOpcode::G_PREFETCH:
@@ -1742,12 +1763,20 @@ bool DAGGERInstructionSelector::tryVirtualize(MachineInstr &MI) {
         return false;
     }
     Register SlotVal = tmp();
+    // Formal-argument identity (section 6.3 attack 3): tagged only
+    // for formal captures recorded by call lowering.
+    int64_t FormalBits = 0;
+    int FC = MF.getInfo<DAGGERMachineFunctionInfo>()->getFormalCapture(&MI);
+    if (FC >= 0 && MI.getOperand(0).getImm() < (1 << 20))
+      FormalBits = (int64_t(1) << 20) | (int64_t(FC & 0xFFFF) << 24) |
+                   ((FC >> 16) ? (int64_t(1) << 40) : 0);
     if (Opcode == DAGGER::CAPTURE_MAILBOX)
       vop(VK_CAPTURE,
-          MI.getOperand(0).getImm() | VFlagChainable, 0,
+          MI.getOperand(0).getImm() | VFlagChainable | FormalBits, 0,
           SlotVal, {});
     else
-      vop(VK_CAPTURE_STACK, MI.getOperand(0).getImm(), 0, SlotVal, {});
+      vop(VK_CAPTURE_STACK, MI.getOperand(0).getImm() | FormalBits, 0,
+          SlotVal, {});
     for (unsigned I = 1, N = MI.getNumOperands(); I < N; I += 5) {
       Register PartReg = MI.getOperand(I).getReg();
       unsigned ByteOff = MI.getOperand(I + 1).getImm();

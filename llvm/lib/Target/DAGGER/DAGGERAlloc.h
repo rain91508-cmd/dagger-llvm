@@ -23,15 +23,23 @@
 //   BINOP/RIOP/FP_BINOP/FP_UNOP: aux[15:0] = final-form opcode naming the
 //     operation class (RR48/RI48/FP48 form), aux[16] = variable-latency
 //     tail (consumer may not continue this fiber), aux[17] = chain-able.
-//   LOAD:  aux = bytes | kind<<8 | descriptor ordinal<<16
-//          | volatile/barrier flag<<60 (stage 4c).
-//   STORE: aux = bytes | descriptor ordinal<<16 | flag<<60.
+//   LOAD:  aux = bytes | kind<<8 | descriptor ordinal<<16 (24 bits)
+//          | alias-scope id<<40 | noalias-scope id<<48
+//          | TBAA tag id<<56 | volatile/barrier flag<<60 (stage 4c,
+//          section 6.3 attack 3; scope/TBAA ids index the
+//          MachineFunctionInfo tables, 0 = no metadata claim).
+//   STORE: aux = bytes | descriptor ordinal<<16 | scope/noalias/TBAA
+//          ids as LOAD | flag<<60.
 //   RDSPEC: aux = packed special source operand (SP/LR).
 //   CAPTURE/PUBLISH: aux = mailbox slot | flags (ABI v1, ruling 36;
 //     capture reads h0.slot, publish writes h0; allocator sequences the
 //     descending publish burst and captures before any publish, 4b).
+//     Formal-argument captures additionally carry bit 20, the argument
+//     index at bits 24..39, and the parameter noalias (restrict) flag
+//     at bit 40 (section 6.3 attack 3 provenance identity).
 //   CAPTURE_STACK/PUBLISH_STACK: aux = byte offset in the incoming /
-//     outgoing stack area; atomic descriptor actions like slot accesses.
+//     outgoing stack area (formal bits as CAPTURE); atomic descriptor
+//     actions like slot accesses.
 //   BRCOND: src = condition, extra operands = true/false blocks.
 //   BRIND: src = target address.
 // Phi nodes travel as generic PHI pseudos (destination def, then incoming

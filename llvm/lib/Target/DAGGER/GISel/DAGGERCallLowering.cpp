@@ -42,6 +42,7 @@ struct Part {
 
 struct SlotAction {
   unsigned Slot = 0;
+  int ArgIdx = -1; // original argument index (attack 3 identity)
   SmallVector<Part, 4> Parts;
   // Byval transport instead of Parts: copy bytes [ByValOff, +ByValSize).
   bool IsByVal = false;
@@ -127,6 +128,7 @@ static bool assignSlots(const DAGGERCallLowering &CL, MachineIRBuilder &B,
 
     if (Flags.isSRet()) {
       SlotAction A;
+      A.ArgIdx = int(Arg.OrigArgIndex);
       A.Slot = NextSlot++;
       A.Parts.push_back({Arg.Regs[0], 0, 64, 2, 0});
       Actions.push_back(A);
@@ -139,6 +141,7 @@ static bool assignSlots(const DAGGERCallLowering &CL, MachineIRBuilder &B,
       if (Size > 16) {
         // Pointer to caller-made copy takes one slot.
         SlotAction A;
+        A.ArgIdx = int(Arg.OrigArgIndex);
         A.Slot = NextSlot++;
         A.Parts.push_back({Arg.Regs[0], 0, 64, 2, 0});
         Actions.push_back(A);
@@ -154,6 +157,7 @@ static bool assignSlots(const DAGGERCallLowering &CL, MachineIRBuilder &B,
       unsigned NumSlots = (Size + 7) / 8;
       for (unsigned I = 0; I < NumSlots; ++I) {
         SlotAction A;
+        A.ArgIdx = int(Arg.OrigArgIndex);
         A.Slot = NextSlot++;
         A.IsByVal = true;
         A.ByValPtr = Arg.Regs[0];
@@ -177,8 +181,10 @@ static bool assignSlots(const DAGGERCallLowering &CL, MachineIRBuilder &B,
     if (AllocSize == 0)
       NumSlots = 0;
     SmallVector<SlotAction, 2> Local(NumSlots);
-    for (unsigned I = 0; I < NumSlots; ++I)
+    for (unsigned I = 0; I < NumSlots; ++I) {
       Local[I].Slot = BaseSlot + I;
+      Local[I].ArgIdx = int(Arg.OrigArgIndex);
+    }
 
     for (unsigned I = 0, E = Split.size(); I < E; ++I) {
       Type *PartTy = Split[I].Ty;
@@ -259,7 +265,8 @@ static void assignBank(MachineIRBuilder &B, ArrayRef<SlotAction> Actions) {
 // Emit capture pseudos (mailbox slots in any order: captures never write
 // hand 0; stack slots load from incoming area).
 static void emitCaptures(MachineIRBuilder &B,
-                         ArrayRef<SlotAction> Actions) {
+                         ArrayRef<SlotAction> Actions,
+                         const Function *FormalF = nullptr) {
   assignBank(B, Actions);
   DenseSet<Register> SeenDefs;
   for (const SlotAction &A : Actions) {
@@ -275,14 +282,21 @@ static void emitCaptures(MachineIRBuilder &B,
       (void)MIB;
       continue;
     }
+    MachineInstrBuilder MIB;
     if (A.Slot < 8) {
-      auto MIB = B.buildInstr(DAGGER::CAPTURE_MAILBOX).addImm(A.Slot);
-      addPartOperands(MIB, A, /*IsDef=*/true, &SeenDefs);
+      MIB = B.buildInstr(DAGGER::CAPTURE_MAILBOX).addImm(A.Slot);
     } else {
-      auto MIB =
-          B.buildInstr(DAGGER::CAPTURE_STACK).addImm((A.Slot - 8) * 8);
-      addPartOperands(MIB, A, /*IsDef=*/true, &SeenDefs);
+      MIB = B.buildInstr(DAGGER::CAPTURE_STACK).addImm((A.Slot - 8) * 8);
     }
+    // Formal-argument identity for contract provenance (section 6.3
+    // attack 3): only formal captures are tagged, never call returns.
+    if (FormalF && A.ArgIdx >= 0) {
+      bool NoAlias = FormalF->getAttributes().hasParamAttr(
+          unsigned(A.ArgIdx), Attribute::NoAlias);
+      B.getMF().getInfo<DAGGERMachineFunctionInfo>()->setFormalCapture(
+          MIB.getInstr(), A.ArgIdx, NoAlias);
+    }
+    addPartOperands(MIB, A, /*IsDef=*/true, &SeenDefs);
   }
 }
 
@@ -355,7 +369,7 @@ bool DAGGERCallLowering::lowerFormalArguments(
   if (!assignSlots(*this, B, Args, /*Capture=*/true, CC, Actions, TotalSlots,
                    SRetReg))
     return false;
-  emitCaptures(B, Actions);
+  emitCaptures(B, Actions, &F);
 
   auto *Info = MF.getInfo<DAGGERMachineFunctionInfo>();
   if (SRetReg.isValid())

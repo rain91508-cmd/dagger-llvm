@@ -84,6 +84,7 @@
 #include "llvm/IR/GlobalAlias.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Metadata.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
@@ -276,6 +277,8 @@ struct Node {
   SmallVector<int, 8> WalkNodes; // chained walk store nodes in segment
   int WalkLen = 0;
   bool Volatile = false;
+  // Section 6.3 attack 3 alias metadata ids (0 = no claim).
+  int ScopeId = 0, NoAliasId = 0, TbaaId = 0;
   // Stage 4e stream assignment: trigger load stream id (0 = none,
   // window-relative at the trigger block), region/descriptor plan
   // indices for synthetic config/pop nodes and trigger loads.
@@ -453,6 +456,17 @@ struct Prov {
   bool OffKnown = false;
   int64_t Off = 0;
   bool Wild = false; // loop-phi self-reference wildcard (join helper)
+  // Section 6.3 attack 3 identity for unknown bases: Id names the
+  // base value (formal argument index + 1, or a load-result node id
+  // offset by 100000); BasedOnArg is the formal argument the value
+  // is based on (-1 = not provably based on one argument), NoAlias
+  // its restrict/noalias parameter flag. Identity alone proves
+  // same-object offset reasoning; noalias disjointness is claimed
+  // only against known objects and other arguments, never against
+  // a loaded pointer that could have been based on the argument.
+  int Id = -1;
+  int BasedOnArg = -1;
+  bool NoAlias = false;
 };
 
 struct MemOp {
@@ -461,6 +475,7 @@ struct MemOp {
   int Bytes = 8;
   Prov P;
   bool Volatile = false;
+  int ScopeId = 0, NoAliasId = 0, TbaaId = 0; // attack 3 metadata
   int Class = 0;      // alias class (store class / load component class)
   int Mode = 1, Dep = 0, Link = 0, LinkTarget = -1, Producer = -1;
   // Downgrade reason (census, section 6.3): 0 proved, 1 volatile,
@@ -691,8 +706,11 @@ struct Allocator {
       if (O < MI->getNumOperands())
         N.Extra2 = MI->getOperand(O++);
       if (N.Kind == VK_LOAD || N.Kind == VK_STORE) {
-        N.DescOrdinal = int((N.Aux >> 16) & 0xFFFFFFFFFFLL);
+        N.DescOrdinal = int((N.Aux >> 16) & 0xFFFFFFLL);
         N.Volatile = (N.Aux >> 60) & 1;
+        N.ScopeId = int((N.Aux >> 40) & 0xFF);
+        N.NoAliasId = int((N.Aux >> 48) & 0xFF);
+        N.TbaaId = int((N.Aux >> 56) & 0xF);
       }
       S.Nodes.push_back(N);
     }
@@ -5238,6 +5256,17 @@ Prov joinProv(const Prov &A, const Prov &B) {
     R.OffKnown = false;
     return R;
   }
+  if (A.Base == Prov::Unknown && B.Base == Prov::Unknown) {
+    // Same base value on both arms keeps identity (loop pointer
+    // phis based on one argument are the common case).
+    if (A.Id >= 0 && A.Id == B.Id && A.BasedOnArg == B.BasedOnArg) {
+      Prov R = A;
+      if (!A.OffKnown || !B.OffKnown || A.Off != B.Off)
+        R.OffKnown = false;
+      return R;
+    }
+    return Prov();
+  }
   if (A.Base == Prov::Unknown || B.Base == Prov::Unknown)
     return Prov();
   if (A.Base != B.Base)
@@ -5353,36 +5382,61 @@ Prov Allocator::provOfValue(Segment &S, int Vi,
     if (N.Op() != DAGGER::ADD48 && N.Op() != DAGGER::SUB48)
       return Prov();
     Prov A = srcProv(N.Srcs[0]);
+    auto hasBase = [](const Prov &P) {
+      return P.Base != Prov::Unknown || P.Id >= 0;
+    };
     int64_t C;
-    if (A.Base != Prov::Unknown && constOf(N.Srcs[1], C)) {
+    if (hasBase(A) && constOf(N.Srcs[1], C)) {
       if (A.OffKnown)
         A.Off += N.Op() == DAGGER::ADD48 ? C : -C;
       return A;
     }
     if (N.Op() == DAGGER::ADD48) {
       Prov B = srcProv(N.Srcs[1]);
-      if (B.Base != Prov::Unknown && constOf(N.Srcs[0], C)) {
+      if (hasBase(B) && constOf(N.Srcs[0], C)) {
         if (B.OffKnown)
           B.Off += C;
         return B;
       }
-      // base + index: object known, offset unknown.
-      if (A.Base != Prov::Unknown && B.Base == Prov::Unknown) {
+      // base + index: object/identity known, offset unknown. The
+      // index side must carry no base of its own.
+      if (hasBase(A) && !hasBase(B)) {
         A.OffKnown = false;
         return A;
       }
-      if (B.Base != Prov::Unknown && A.Base == Prov::Unknown) {
+      if (hasBase(B) && !hasBase(A)) {
         B.OffKnown = false;
         return B;
       }
-    } else if (A.Base != Prov::Unknown) {
+    } else if (hasBase(A)) {
       Prov B = srcProv(N.Srcs[1]);
-      if (B.Base == Prov::Unknown) {
+      if (!hasBase(B)) {
         A.OffKnown = false; // base - index
         return A;
       }
     }
     return Prov();
+  }
+  case VK_CAPTURE:
+  case VK_CAPTURE_STACK: {
+    Prov P;
+    if (N.Aux & (int64_t(1) << 20)) {
+      int Arg = int((N.Aux >> 24) & 0xFFFF);
+      P.Id = Arg + 1;
+      P.BasedOnArg = Arg;
+      P.NoAlias = (N.Aux >> 40) & 1;
+      P.OffKnown = true;
+      P.Off = 0;
+    }
+    return P;
+  }
+  case VK_LOAD: {
+    // Loaded pointer identity: same SSA value, unknown object.
+    Prov P;
+    P.Id = 100000 + S.SegIdx * 10000 + N.Idx;
+    P.OffKnown = true;
+    P.Off = 0;
+    return P;
   }
   case VK_COPY:
     return srcProv(N.Srcs[0]);
@@ -5397,6 +5451,23 @@ bool Allocator::mayAliasProv(const Prov &A, int BytesA, const Prov &B,
                              int BytesB) {
   bool AKnown = A.Base != Prov::Unknown && !A.Wild;
   bool BKnown = B.Base != Prov::Unknown && !B.Wild;
+  // Attack 3: same base value with disjoint static offsets.
+  if (A.Id >= 0 && A.Id == B.Id && A.OffKnown && B.OffKnown &&
+      (A.Off + BytesA <= B.Off || B.Off + BytesB <= A.Off))
+    return false;
+  // Attack 3: noalias (restrict) argument values do not alias
+  // values not based on them (LLVM LangRef): known objects and
+  // other formal arguments qualify; a loaded pointer does not,
+  // since it could have been based on the argument through memory.
+  auto noAliasDisjoint = [](const Prov &X, const Prov &Y, bool YKnown) {
+    if (!X.NoAlias || X.BasedOnArg < 0)
+      return false;
+    if (YKnown)
+      return true;
+    return Y.BasedOnArg >= 0 && Y.BasedOnArg != X.BasedOnArg;
+  };
+  if (noAliasDisjoint(A, B, BKnown) || noAliasDisjoint(B, A, AKnown))
+    return false;
   if (AKnown && BKnown) {
     if (A.Base != B.Base)
       return false;
@@ -5463,6 +5534,9 @@ void Allocator::analyzeContract(
       M.IsLoad = N.Kind == VK_LOAD;
       M.Bytes = int(N.Aux & 0xFF);
       M.Volatile = N.Volatile;
+      M.ScopeId = N.ScopeId;
+      M.NoAliasId = N.NoAliasId;
+      M.TbaaId = N.TbaaId;
       int Vi = valueIdx(S, N.Srcs[0]);
       std::set<Register> Visited;
       M.P = Vi >= 0 ? provOfValue(S, Vi, Visited) : Prov();
@@ -5781,10 +5855,62 @@ void Allocator::analyzeContract(
     M.StaOff += SegEntry[M.Seg].second;
   }
 
+  // Attack 3 metadata alias query: alias-scope/noalias single-scope
+  // intersection and TBAA access-type subtree disjointness are
+  // contractual no-alias facts; everything else falls through to
+  // provenance. TBAA claim is the scalar rule only: access types in
+  // different subtrees (neither ancestor of the other) do not alias;
+  // omnipotent char is an ancestor of every scalar type, so char
+  // accesses still may-alias everything.
+  auto tbaaDisjoint = [&](int IdA, int IdB) {
+    auto *Info = MF.getInfo<DAGGERMachineFunctionInfo>();
+    const MDNode *TA = Info->tbaaNode(IdA);
+    const MDNode *TB = Info->tbaaNode(IdB);
+    if (!TA || !TB || TA->isTBAAVtableAccess() ||
+        TB->isTBAAVtableAccess())
+      return false;
+    auto accessType = [](const MDNode *Tag) -> const MDNode * {
+      if (Tag->getNumOperands() < 2)
+        return nullptr;
+      if (isa<MDString>(Tag->getOperand(0)))
+        return Tag; // old-style type node
+      return dyn_cast<MDNode>(Tag->getOperand(1));
+    };
+    const MDNode *AA = accessType(TA);
+    const MDNode *AB = accessType(TB);
+    if (!AA || !AB || AA->getNumOperands() < 2 ||
+        AB->getNumOperands() < 2)
+      return false;
+    auto isAncestor = [](const MDNode *Ty, const MDNode *Anc) {
+      for (const MDNode *Cur = Ty; Cur;) {
+        if (Cur == Anc)
+          return true;
+        if (Cur->getNumOperands() < 2 ||
+            !isa<MDString>(Cur->getOperand(0)))
+          return false;
+        Cur = dyn_cast<MDNode>(Cur->getOperand(1));
+      }
+      return false;
+    };
+    return !isAncestor(AA, AB) && !isAncestor(AB, AA);
+  };
+  std::function<bool(const MemOp &, const MemOp &)> mayAliasOps =
+      [&](const MemOp &A, const MemOp &B) {
+        if (A.ScopeId && A.ScopeId == B.NoAliasId)
+          return false;
+        if (B.ScopeId && B.ScopeId == A.NoAliasId)
+          return false;
+        if (tbaaDisjoint(A.TbaaId, B.TbaaId))
+          return false;
+        return mayAliasProv(A.P, A.Bytes, B.P, B.Bytes);
+      };
+
   // Alias classes: may-alias connected components over known-base
-  // accesses. Unknown-address (escaping) stores are class 0, the
-  // global chain every chained load walks (dual walk k union 0).
-  // Frame-private slot stores take reserved class 15 at emission.
+  // accesses and argument-based accesses (attack 3: restrict bases
+  // form their own components). Other unknown-address (escaping)
+  // stores are class 0, the global chain every chained load walks
+  // (dual walk k union 0). Frame-private slot stores take reserved
+  // class 15 at emission.
   SmallVector<int, 32> Parent(MemOps.size());
   for (int I = 0, E = MemOps.size(); I < E; ++I) Parent[I] = I;
   std::function<int(int)> findRoot = [&](int X) {
@@ -5792,13 +5918,14 @@ void Allocator::analyzeContract(
   };
   if (ContractOn) {
     for (int I = 0, E = MemOps.size(); I < E; ++I) {
-      if (MemOps[I].Volatile || MemOps[I].P.Base == Prov::Unknown)
+      if (MemOps[I].Volatile || (MemOps[I].P.Base == Prov::Unknown &&
+                                 MemOps[I].P.BasedOnArg < 0))
         continue;
       for (int J = I + 1; J < E; ++J) {
-        if (MemOps[J].Volatile || MemOps[J].P.Base == Prov::Unknown)
+        if (MemOps[J].Volatile || (MemOps[J].P.Base == Prov::Unknown &&
+                                 MemOps[J].P.BasedOnArg < 0))
           continue;
-        if (mayAliasProv(MemOps[I].P, MemOps[I].Bytes, MemOps[J].P,
-                         MemOps[J].Bytes)) {
+        if (mayAliasOps(MemOps[I], MemOps[J])) {
           int RI = findRoot(I), RJ = findRoot(J);
           if (RI != RJ)
             Parent[RI] = RJ; // bridging access merges classes
@@ -5807,7 +5934,9 @@ void Allocator::analyzeContract(
     }
     std::map<int, SmallVector<int, 8>> Comps;
     for (int I = 0, E = MemOps.size(); I < E; ++I)
-      if (!MemOps[I].Volatile && MemOps[I].P.Base != Prov::Unknown)
+      if (!MemOps[I].Volatile &&
+          (MemOps[I].P.Base != Prov::Unknown ||
+           MemOps[I].P.BasedOnArg >= 0))
         Comps[findRoot(I)].push_back(I);
     struct CompInfo { int Root, Stores, MinOrd; };
     SmallVector<CompInfo, 16> CompList;
@@ -5835,7 +5964,8 @@ void Allocator::analyzeContract(
       }
     }
     for (int I = 0, E = MemOps.size(); I < E; ++I) {
-      if (MemOps[I].Volatile || MemOps[I].P.Base == Prov::Unknown)
+      if (MemOps[I].Volatile || (MemOps[I].P.Base == Prov::Unknown &&
+                                 MemOps[I].P.BasedOnArg < 0))
         MemOps[I].Class = 0;
       else
         MemOps[I].Class = CompClass[findRoot(I)];
@@ -5917,9 +6047,13 @@ void Allocator::analyzeContract(
     return Reach[blockOf(P)].count(G.Block) > 0;
   };
   auto mayAliasMem = [&](const MemOp &S, const MemOp &L) {
-    return mayAliasProv(S.P, S.Bytes, L.P, L.Bytes);
+    return mayAliasOps(S, L);
   };
   auto coversAll = [&](const MemOp &P, const MemOp &L) {
+    if (P.P.Id >= 0 && P.P.Id == L.P.Id && P.P.OffKnown &&
+        L.P.OffKnown && P.P.Off <= L.P.Off &&
+        P.P.Off + P.Bytes >= L.P.Off + L.Bytes)
+      return true; // same base value, static cover (attack 3)
     return P.P.Base != Prov::Unknown && P.P.Base == L.P.Base &&
            P.P.OffKnown && L.P.OffKnown &&
            ((P.P.Base == Prov::Frame && P.P.FI == L.P.FI) ||
@@ -6424,12 +6558,14 @@ void Allocator::analyzeContract(
         // Known-cover mask from a visited store (same base, static
         // offset); unknown-cover stores contribute nothing static.
         auto coverMask = [&](const MemOp &S) -> unsigned {
-          if (S.P.Base == Prov::Unknown || S.P.Base != L.P.Base ||
+          bool SameId = S.P.Id >= 0 && S.P.Id == L.P.Id;
+          if ((!SameId &&
+               (S.P.Base == Prov::Unknown || S.P.Base != L.P.Base)) ||
               !S.P.OffKnown || !L.P.OffKnown)
             return 0;
-          if (S.P.Base == Prov::Frame && S.P.FI != L.P.FI)
+          if (!SameId && S.P.Base == Prov::Frame && S.P.FI != L.P.FI)
             return 0;
-          if (S.P.Base == Prov::Global && S.P.GV != L.P.GV)
+          if (!SameId && S.P.Base == Prov::Global && S.P.GV != L.P.GV)
             return 0;
           unsigned Mask = 0;
           for (int B = 0; B < L.Bytes; ++B) {
@@ -6656,7 +6792,12 @@ void Allocator::analyzeContract(
              << " loop_carried=" << LoopCarried
              << " join_prod=" << JoinProd << " gap_call=" << GapCall
              << " gap_template=" << GapTemplate
-             << " gap_unknown_count=" << GapUnknown << "\n";
+             << " gap_unknown_count=" << GapUnknown
+             << " prov_id=" << L.P.Id
+             << " based_on_arg=" << L.P.BasedOnArg
+             << " noalias=" << (L.P.NoAlias ? 1 : 0)
+             << " scope=" << L.ScopeId << " noalias_scope=" << L.NoAliasId
+             << " tbaa=" << L.TbaaId << "\n";
     }
   }
 }
@@ -7172,7 +7313,7 @@ struct Emitter {
       In.Placement = Cursor;
       MachineInstrBuilder MIB =
           build(DAGGER::LOAD_INCOMING2, N.DL, In);
-      MIB.addFrameIndex(A.dummyFI()).addImm(N.Aux).addImm(Cursor);
+      MIB.addFrameIndex(A.dummyFI()).addImm(N.Aux & 0xFFFFF).addImm(Cursor);
       DescCounter++;
       Loc &L = Locs[DstVi];
       L.WindowDesc = DescCounter;
@@ -8416,7 +8557,7 @@ void expandNodeMemoryHome(Allocator &A, Segment &S, Node &N,
     MachineInstrBuilder MIB = BuildMI(
         MBB, It, DL, MBB.getParent()->getSubtarget().getInstrInfo()->get(
                          DAGGER::LOAD_INCOMING));
-    MIB.addFrameIndex(A.dummyFI()).addImm(N.Aux);
+    MIB.addFrameIndex(A.dummyFI()).addImm(N.Aux & 0xFFFFF);
     emitMoveToHand(MBB, It, DL, 1, srcWindow());
     storeHand(N.Dst, 1);
     break;
