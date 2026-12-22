@@ -95,7 +95,7 @@ static cl::opt<bool> AllocDumpDag(
     "dagger-alloc-dump-dag", cl::init(false),
     cl::desc("Dump segment DAGs for lane cut-vs-k measurement (4d)"));
 enum CorruptKind { CorruptNone, CorruptDistance, CorruptOrdinal,
-                   CorruptContract, CorruptLane };
+                   CorruptContract, CorruptLane, CorruptCapture };
 static cl::opt<CorruptKind> AllocCorrupt(
     "dagger-alloc-corrupt", cl::init(CorruptNone),
     cl::desc("Test hook: corrupt emitted segment to prove checkers fire"),
@@ -105,7 +105,10 @@ static cl::opt<CorruptKind> AllocCorrupt(
                clEnumValN(CorruptContract, "contract",
                           "corrupt one contract field (dep/class/link/reuse)"),
                clEnumValN(CorruptLane, "lane",
-                          "corrupt one remote-operand lane (stage 4d)")));
+                          "corrupt one remote-operand lane (stage 4d)"),
+               clEnumValN(CorruptCapture, "capture",
+                          "move one mailbox capture after a lane-0 "
+                          "hand-0 write (capture-slot shift)")));
 static cl::opt<unsigned> AllocLanes(
     "dagger-alloc-lanes", cl::init(2),
     cl::desc("DAGGER stage 4d lane count (default 2, ruling D8; "
@@ -2547,6 +2550,22 @@ struct Scheduler {
   // refresh the hand-0 export on the current lane; an entry or
   // capture value consumed cross-lane fork-exports to lane-0 hand 0
   // first. Otherwise relay within the current lane as in 4a-4c.
+  // Mailbox captures read fixed hand-0 distances (slot i at h0.i,
+  // ruling 36): any lane-0 hand-0 write before a pending capture
+  // shifts its slot. Stage 4d hand-0 exports (cross-lane values
+  // produced on lane 0) are such writes and originally were not
+  // ordered against captures -- only publishes were -- so a
+  // capture could read an exported constant instead of its
+  // argument (private CoreMark crc16 misexecution, 2026-12-22).
+  // Generalised rule: no lane-0 hand-0 write (export, relay /
+  // fork-export, publish) schedules while a capture is pending.
+  bool pendingCapture() {
+    for (Node &M : S.Nodes)
+      if (!M.Dropped && M.Kind == VK_CAPTURE && !DoneNodes.count(M.Idx))
+        return true;
+    return false;
+  }
+
   bool relayValue(int Vi) {
     Value &V = S.Values[Vi];
     if (!V.Readable)
@@ -2633,6 +2652,8 @@ struct Scheduler {
       }
       BestHand = 0;
       TargetLane = CurLane;
+      if (TargetLane == 0 && pendingCapture())
+        return false; // would shift pending mailbox capture slots
     } else {
       // Quietest free hand on the target lane, provided the relay
       // write itself expires no other pending value on that hand.
@@ -2725,6 +2746,11 @@ struct Scheduler {
     if (N.Dst.isValid())
       DstV = &S.Values[valIdx(N.Dst)];
     bool Export = DstV && DstV->NeedsExport;
+    // Lane-0 hand-0 export before pending captures shifts their
+    // mailbox slots (see pendingCapture); retry after captures.
+    if (Export && DstV->ExportLane == 0 && DstV->ExportHand == 0 &&
+        pendingCapture())
+      return false;
     if (Export && !remedyBeforeWrite(DstV->ExportLane, DstV->ExportHand,
                                     exportWrites(N)))
       return false;
@@ -5776,6 +5802,7 @@ bool checkSegment(Emitter &E,
     }
   }
   int LastPublishSlot = INT_MAX;
+  bool Hand0Written = false; // lane-0 hand-0 write seen in segment
   long InvariantWrites = 0;
   auto noteHandWrite = [&](int Lane, int Hand) {
     if (Lane == 0 && (Hand == 11 || Hand == 12) && E.A.inLoop(E.S.MBB))
@@ -5864,9 +5891,17 @@ bool checkSegment(Emitter &E,
     if (Placement >= 0 && (Placement >> 5) >= int(E.A.LaneCount))
       return false;
     // ABI boundary order: captures before publishes, publishes
-    // descending (ruling 36).
-    if (In.CaptureSlot >= 0 && LastPublishSlot != INT_MAX)
-      return false;
+    // descending (ruling 36). Generalised (2026-12-22): captures
+    // precede every lane-0 hand-0 write, since exports/relays to
+    // hand 0 shift pending capture slots exactly as publishes do;
+    // the encoded capture source must name h0.<slot> exactly.
+    if (In.CaptureSlot >= 0) {
+      if (LastPublishSlot != INT_MAX || Hand0Written)
+        return false;
+      int64_t Packed = MI->getOperand(2).getImm();
+      if (Packed != srcHand(0, In.CaptureSlot))
+        return false;
+    }
     if (In.PublishSlot >= 0) {
       if (In.PublishSlot >= LastPublishSlot)
         return false;
@@ -5885,8 +5920,10 @@ bool checkSegment(Emitter &E,
       if (!checkSrc(Packed, SI, SrcPlacement))
         return false;
     }
-    if (In.PublishSlot >= 0)
+    if (In.PublishSlot >= 0) {
       HandStack[0].push_back(-(100 + In.PublishSlot));
+      Hand0Written = true;
+    }
     // Contract field verification (stage 4c): encoded mode/dep/
     // class/link/reuse/offset must match allocator intent exactly.
     if (Op == DAGGER::LDOP16 || Op == DAGGER::LDOPX) {
@@ -5992,6 +6029,8 @@ bool checkSegment(Emitter &E,
           // pads are lane 0 (emitter re-bases the cursor).
           HandStack[(Cursor >> 5) * 16 + Hand].push_back(-1);
           noteHandWrite(Cursor >> 5, Hand);
+          if ((Cursor >> 5) == 0 && Hand == 0)
+            Hand0Written = true;
         }
       }
     }
@@ -6004,6 +6043,8 @@ bool checkSegment(Emitter &E,
           return false;
         HandStack[(Placement >> 5) * 16 + Hand].push_back(In.DstValue);
         noteHandWrite(Placement >> 5, Hand);
+        if ((Placement >> 5) == 0 && Hand == 0)
+          Hand0Written = true;
       } else if (Size == 2) { // CHAIN forms: fiber register only
         if (Placement >= 0)
           FiberVal[Placement] = In.DstValue;
@@ -6021,6 +6062,8 @@ bool checkSegment(Emitter &E,
             HandStack[Payload < 13 ? Lane * 16 + Payload : Payload]
                 .push_back(In.DstValue);
             noteHandWrite(Lane, Payload);
+            if (Lane == 0 && Payload == 0)
+              Hand0Written = true;
           }
         }
       }
@@ -6625,6 +6668,38 @@ bool DAGGERAllocPass::runOnMachineFunction(MachineFunction &MF) {
             }
             if (Corrupted)
               break;
+          }
+        } else if (allocCorruptMode() == 5) {
+          // Move one mailbox capture after a later lane-0 hand-0
+          // write; the capture checker must reject the shifted
+          // slot (2026-12-22 misexecution regression).
+          MachineInstr *Cap = nullptr, *Wr = nullptr;
+          for (MachineInstr *MI : E->Emitted) {
+            if (!Cap && E->Intents[MI].CaptureSlot >= 0) {
+              Cap = MI;
+              continue;
+            }
+            if (Cap && MI->getDesc().getSize() > 2 &&
+                MI->getNumOperands() > 1 &&
+                MI->getOperand(1).isImm()) {
+              int64_t Dst = MI->getOperand(1).getImm();
+              int Mode = int(Dst >> 4), Payload = int(Dst & 15);
+              int Pl = E->Intents[MI].Placement;
+              if ((Mode == 1 || Mode == 2) && Payload == 0 &&
+                  Pl >= 0 && (Pl >> 5) == 0) {
+                Wr = MI;
+                break;
+              }
+            }
+          }
+          if (Cap && Wr) {
+            Cap->removeFromParent();
+            Wr->getParent()->insertAfter(
+                MachineBasicBlock::iterator(Wr), Cap);
+            auto &Vec = E->Emitted;
+            Vec.erase(llvm::find(Vec, Cap));
+            Vec.insert(llvm::find(Vec, Wr) + 1, Cap);
+            Corrupted = true;
           }
         } else if (allocCorruptMode() == 3) {
           // Corrupt one contract field: dep/class/link/reuse offset
