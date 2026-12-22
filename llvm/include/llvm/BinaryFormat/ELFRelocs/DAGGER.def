@@ -1,0 +1,20 @@
+#ifndef ELF_RELOC
+#error "ELF_RELOC must be defined"
+#endif
+
+// DAGGER relocations. Field positions are fixed per type (see
+// DAGGERAsmBackend.cpp); PC-relative types hold parcel offsets
+// ((S + A - P) / 2), absolute types hold S + A in the field.
+ELF_RELOC(R_DAGGER_NONE,        0)
+ELF_RELOC(R_DAGGER_8,           1)
+ELF_RELOC(R_DAGGER_16,          2)
+ELF_RELOC(R_DAGGER_32,          3)
+ELF_RELOC(R_DAGGER_64,          4)
+ELF_RELOC(R_DAGGER_BR8_PCREL,   5)
+ELF_RELOC(R_DAGGER_BR14_PCREL,  6)
+ELF_RELOC(R_DAGGER_BR15_PCREL,  7)
+ELF_RELOC(R_DAGGER_CALL26_PCREL, 8)
+ELF_RELOC(R_DAGGER_LI26,        9)
+ELF_RELOC(R_DAGGER_LI42,        10)
+ELF_RELOC(R_DAGGER_JMP24,       11)
+ELF_RELOC(R_DAGGER_CALLX32,     12)

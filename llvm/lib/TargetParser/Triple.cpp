@@ -60,12 +60,15 @@ StringRef Triple::getArchTypeName(ArchType Kind) {
     return "armeb";
   case avr:
     return "avr";
+
   case bpfeb:
     return "bpfeb";
   case bpfel:
     return "bpfel";
   case csky:
     return "csky";
+  case dagger64:
+    return "dagger64";
   case dxil:
     return "dxil";
   case hexagon:
@@ -320,6 +323,9 @@ StringRef Triple::getArchTypePrefix(ArchType Kind) {
 
   case avr:
     return "avr";
+
+  case dagger64:
+    return "dagger";
 
   case ppc64:
   case ppc64le:
@@ -667,6 +673,7 @@ Triple::ArchType Triple::parseArch(StringRef ArchName) {
           .Case("avr", Triple::avr)
           .Case("m68k", Triple::m68k)
           .Case("msp430", Triple::msp430)
+          .Case("dagger64", Triple::dagger64)
           .Cases({"mips", "mipseb", "mipsallegrex", "mipsisa32r6", "mipsr6"},
                  Triple::mips)
           .Cases({"mipsel", "mipsallegrexel", "mipsisa32r6el", "mipsr6el"},
@@ -1079,6 +1086,9 @@ static Triple::ObjectFormatType getDefaultFormat(const Triple &T) {
   case Triple::spirv32:
   case Triple::spirv64:
     return Triple::SPIRV;
+
+  case Triple::dagger64:
+    return Triple::ELF;
 
   case Triple::dxil:
     return Triple::DXContainer;
@@ -1822,6 +1832,7 @@ unsigned Triple::getArchPointerBitWidth(llvm::Triple::ArchType Arch) {
   case llvm::Triple::aarch64:
   case llvm::Triple::aarch64_be:
   case llvm::Triple::amdgpu:
+  case llvm::Triple::dagger64:
   case llvm::Triple::amdil64:
   case llvm::Triple::bpfeb:
   case llvm::Triple::bpfel:
@@ -2262,6 +2273,7 @@ bool Triple::isLittleEndian() const {
   case Triple::avr:
   case Triple::bpfel:
   case Triple::csky:
+  case Triple::dagger64:
   case Triple::dxil:
   case Triple::hexagon:
   case Triple::hsail64:

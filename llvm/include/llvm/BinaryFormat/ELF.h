@@ -320,6 +320,7 @@ enum {
   EM_CSR_KALIMBA = 219,   // CSR Kalimba architecture family
   EM_AMDGPU = 224,        // AMD GPU architecture
   EM_RISCV = 243,         // RISC-V
+  EM_DAGGER = 0xDA66,     // DAGGER (provisional private value)
   EM_LANAI = 244,         // Lanai 32-bit processor
   EM_BPF = 247,           // Linux kernel bpf virtual machine
   EM_VE = 251,            // NEC SX-Aurora VE
@@ -393,6 +394,11 @@ enum {
 };
 
 #define ELF_RELOC(name, value) name = value,
+
+// DAGGER relocations.
+enum {
+#include "ELFRelocs/DAGGER.def"
+};
 
 // X86_64 relocations.
 enum {

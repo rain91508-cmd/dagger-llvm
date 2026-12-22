@@ -192,6 +192,7 @@ uint16_t ELF::convertArchNameToEMachine(StringRef Arch) {
       .Case("csr_kalimba", EM_CSR_KALIMBA)
       .Case("amdgpu", EM_AMDGPU)
       .Case("riscv", EM_RISCV)
+      .Case("dagger", EM_DAGGER)
       .Case("lanai", EM_LANAI)
       .Case("bpf", EM_BPF)
       .Case("ve", EM_VE)
@@ -247,6 +248,8 @@ uint16_t ELF::convertTripleArchTypeToEMachine(Triple::ArchType ArchType) {
   case Triple::riscv32:
   case Triple::riscv64:
     return EM_RISCV;
+  case Triple::dagger64:
+    return EM_DAGGER;
   case Triple::sparc:
   case Triple::sparcel:
     return EM_SPARC;
@@ -618,6 +621,8 @@ StringRef ELF::convertEMachineToArchName(uint16_t EMachine) {
     return "amdgpu";
   case EM_RISCV:
     return "riscv";
+  case EM_DAGGER:
+    return "dagger";
   case EM_LANAI:
     return "lanai";
   case EM_BPF:
