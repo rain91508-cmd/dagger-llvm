@@ -109,6 +109,9 @@ static cl::opt<AllocModeKind> AllocMode(
                clEnumValN(AllocOn, "full", "alias for on in stage 4b")));
 static cl::opt<bool> AllocStats("dagger-alloc-stats", cl::init(false),
                                 cl::desc("Print DAGGER allocator statistics"));
+static cl::opt<bool> AllocDumpContract(
+    "dagger-alloc-dump-contract", cl::init(false),
+    cl::desc("Dump per-load contract census lines (section 6.3)"));
 static cl::opt<bool> AllocDumpDag(
     "dagger-alloc-dump-dag", cl::init(false),
     cl::desc("Dump segment DAGs for lane cut-vs-k measurement (4d)"));
@@ -213,6 +216,8 @@ struct Stats {
   long BoundaryPhi = 0, BoundaryOther = 0;
   // Stage 4c contract statistics.
   long ModeNone = 0, ModeUnknown = 0, ModeGuaranteed = 0, ModeChained = 0;
+  long ModeNoneNV = 0, ModeUnknownNV = 0, ModeGuaranteedNV = 0;
+  long ModeChainedNV = 0; // non-volatile subset (section 6.3 headline)
   long StoreClass0 = 0, StoreClassN = 0, ClassesUsed = 0;
   long ClassOverflow = 0, ReuseLoads = 0, ReuseStores = 0;
   long ReuseChainMax = 0, DepMax = 0, WalkMax = 0, WalkSum = 0;
@@ -457,6 +462,9 @@ struct MemOp {
   bool Volatile = false;
   int Class = 0;      // alias class (store class / load component class)
   int Mode = 1, Dep = 0, Link = 0, LinkTarget = -1, Producer = -1;
+  // Downgrade reason (census, section 6.3): 0 proved, 1 volatile,
+  // 2 call/gap, 3 no-proof, 4 link/head, 5 dep overflow, 6 class.
+  int Reason = 0;
   SmallVector<int, 8> Walk; // chained visited store MemOp indices
   bool Reuse = false;
   int ReuseOff = 0, ReusePred = -1;
@@ -6006,6 +6014,7 @@ void Allocator::analyzeContract(
         continue;
       if (L.Volatile) {
         St.DowngradeVolatile++;
+        L.Reason = 1;
         continue; // unknown floor
       }
       bool Accessible = accessibleProv(L.P);
@@ -6235,17 +6244,23 @@ void Allocator::analyzeContract(
         continue;
       }
       // Unknown floor, with downgrade reason accounting.
-      if (DepOverflow)
+      if (DepOverflow) {
         St.DowngradeDep++;
-      else if (gapClobberPrecede())
+        L.Reason = 5;
+      } else if (gapClobberPrecede()) {
         St.DowngradeCallGap++;
-      else if (L.Class == 0 && L.P.Base != Prov::Unknown &&
-               St.ClassOverflow > 0)
+        L.Reason = 2;
+      } else if (L.Class == 0 && L.P.Base != Prov::Unknown &&
+                 St.ClassOverflow > 0) {
         St.DowngradeClass++;
-      else if (K > 0 || HeadK >= 0 || Head0 >= 0)
+        L.Reason = 6;
+      } else if (K > 0 || HeadK >= 0 || Head0 >= 0) {
         St.DowngradeLink++;
-      else
+        L.Reason = 4;
+      } else {
         St.DowngradeNoProof++;
+        L.Reason = 3;
+      }
     }
 
     // Conditional-load LDA equalisation (branch+PAD, section 5.3):
@@ -6327,6 +6342,75 @@ void Allocator::analyzeContract(
       if (MemOps[W].Seg == M.Seg)
         N.WalkNodes.push_back(MemOps[W].Node);
     N.WalkLen = int(M.Walk.size());
+  }
+
+  // Per-load contract census (section 6.3 attack 1): raw proof facts
+  // per user load; cause classification lives in the census script.
+  if (AllocDumpContract) {
+    static const char *ModeNames[] = {"none", "unknown", "guaranteed",
+                                      "chained"};
+    static const char *ReasonNames[] = {"proved", "volatile", "callgap",
+                                        "noproof", "link", "dep",
+                                        "class"};
+    for (MemOp &L : MemOps) {
+      if (!L.IsLoad)
+        continue;
+      int AliasPrecede = 0, DomProd = 0, CrossRegionProd = 0;
+      int SameRegionProd = 0, LoopCarried = 0, JoinProd = 0;
+      int CoverProd = 0;
+      for (MemOp &S : MemOps) {
+        if (S.IsLoad || !mayPrecede(S, L) || !mayAliasMem(S, L))
+          continue;
+        AliasPrecede++;
+        if (coversAll(S, L))
+          CoverProd = 1;
+        if (dominatesMem(S, L)) {
+          DomProd = 1;
+          if (S.StaBase >= 0 && S.StaBase == L.StaBase)
+            SameRegionProd = 1;
+          else
+            CrossRegionProd = 1;
+        } else if (inLoopBlock(blockOf(S)) &&
+                   Reach[blockOf(L)].count(blockOf(S)) > 0) {
+          LoopCarried = 1; // producer reaches load via a back edge
+        } else {
+          JoinProd = 1; // producer on some but not all paths
+        }
+      }
+      int GapCall = 0, GapTemplate = 0, GapUnknown = 0;
+      for (auto &G : Gaps) {
+        if (!G.MayStore || !gapMayPrecede(G, L))
+          continue;
+        if (G.Call)
+          GapCall = 1;
+        else
+          GapTemplate = 1;
+        if (G.UnknownCount)
+          GapUnknown = 1;
+      }
+      const char *Base = L.P.Base == Prov::Frame
+                             ? "frame"
+                             : L.P.Base == Prov::Global ? "global"
+                                                        : "unknown";
+      errs() << "DAGGER-CONTRACT-LOAD func=" << MF.getName()
+             << " mode=" << ModeNames[L.Mode]
+             << " reason=" << ReasonNames[L.Reason]
+             << " volatile=" << (L.Volatile ? 1 : 0) << " base=" << Base
+             << " offknown=" << (L.P.OffKnown ? 1 : 0)
+             << " off=" << L.P.Off << " bytes=" << L.Bytes
+             << " class=" << L.Class
+             << " inloop=" << (inLoopBlock(blockOf(L)) ? 1 : 0)
+             << " accessible=" << (accessibleProv(L.P) ? 1 : 0)
+             << " alias_precede=" << AliasPrecede
+             << " dom_prod=" << DomProd
+             << " same_region_prod=" << SameRegionProd
+             << " cross_region_prod=" << CrossRegionProd
+             << " cover_prod=" << CoverProd
+             << " loop_carried=" << LoopCarried
+             << " join_prod=" << JoinProd << " gap_call=" << GapCall
+             << " gap_template=" << GapTemplate
+             << " gap_unknown_count=" << GapUnknown << "\n";
+    }
   }
 }
 
@@ -7056,6 +7140,12 @@ struct Emitter {
       else if (N.Mode == 2) St.ModeGuaranteed++;
       else if (N.Mode == 3) St.ModeChained++;
       else St.ModeUnknown++;
+      if (!N.Volatile) {
+        if (N.Mode == 0) St.ModeNoneNV++;
+        else if (N.Mode == 2) St.ModeGuaranteedNV++;
+        else if (N.Mode == 3) St.ModeChainedNV++;
+        else St.ModeUnknownNV++;
+      }
       if (N.Mode == 2)
         St.DepMax = std::max(St.DepMax, long(N.Dep));
       if (N.Mode == 3) {
@@ -8917,6 +9007,10 @@ bool DAGGERAllocPass::runOnMachineFunction(MachineFunction &MF) {
              << " mode_unknown=" << St.ModeUnknown
              << " mode_guaranteed=" << St.ModeGuaranteed
              << " mode_chained=" << St.ModeChained
+             << " mode_none_nv=" << St.ModeNoneNV
+             << " mode_unknown_nv=" << St.ModeUnknownNV
+             << " mode_guaranteed_nv=" << St.ModeGuaranteedNV
+             << " mode_chained_nv=" << St.ModeChainedNV
              << " store_class0=" << St.StoreClass0
              << " store_classn=" << St.StoreClassN
              << " classes_used=" << St.ClassesUsed
