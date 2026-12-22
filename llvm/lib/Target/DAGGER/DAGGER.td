@@ -5,9 +5,10 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// DAGGER: DAG-Guided Execution without Renaming. MC layer only for now
-// (assembler/disassembler/object emission); codegen is a later phase.
-// Encoding spec: docs/design/isa-encoding.md in the dagger repo.
+// DAGGER: DAG-Guided Execution without Renaming. MC layer (Phase 2) plus
+// GlobalISel codegen skeleton (Phase 3): memory-home allocation on lane 0
+// fiber 0, ABI v1 mailbox. Encoding spec: docs/design/isa-encoding.md in
+// the dagger repo; codegen design: docs/design/llvm-backend.md there.
 //===----------------------------------------------------------------------===//
 
 include "llvm/Target/Target.td"
@@ -36,8 +37,10 @@ class Proc<string Name, list<SubtargetFeature> Features>
 def : Proc<"generic", []>;
 
 include "DAGGERInstrInfo.td"
+include "DAGGERPseudos.td"
+include "GISel/DAGGERRegisterBanks.td"
 
-defm : RemapAllTargetPseudoPointerOperands<DummyRegs>;
+defm : RemapAllTargetPseudoPointerOperands<GPR64>;
 
 def DAGGERInstrInfo : InstrInfo;
 

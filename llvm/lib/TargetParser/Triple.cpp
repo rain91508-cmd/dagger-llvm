@@ -2553,6 +2553,7 @@ ExceptionHandling Triple::getDefaultExceptionHandling() const {
   switch (getArch()) {
   case Triple::arc:
   case Triple::csky:
+  case Triple::dagger64:
   case Triple::hexagon:
   case Triple::lanai:
   case Triple::m68k:

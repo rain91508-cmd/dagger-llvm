@@ -1,0 +1,130 @@
+//===-- DAGGERPseudos.td - DAGGER codegen pseudos ----------*- tablegen -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Phase 3 memory-home pseudos (docs/design/llvm-backend.md in the dagger
+// repo, rulings 34-39). Two families:
+//
+//  * CallLowering pseudos carry vreg operands and are expanded by the
+//    instruction selector into final-form templates. CAPTURE_*/PUBLISH_*
+//    move one ABI slot (mailbox hand 0 or stack) to/from the vreg frame
+//    slots of the aggregate parts packed into it. Variadic part operands
+//    come in groups of four: (vreg, byte offset in slot, width in bits,
+//    kind). Kind: 0 = integer (capture sign-extends to the canonical slot
+//    form; publish masks the part), 1 = float32 (mask to 32 bits),
+//    2 = raw 64-bit part. A single sub-64 part at offset 0 publishes with
+//    the extension kind 3 = zero-extend / 4 = sign-extend instead of
+//    masking, per ABI v1 caller extension.
+//  * Frame pseudos carry a frame-index operand and no vregs; PEI's
+//    eliminateFrameIndex expands them once frame offsets are known.
+//    LOAD_SLOT/LOAD_INCOMING leave the loaded value in the load-result
+//    window at combined distance 0 (source operand h13.0). STORE_SLOT /
+//    STORE_OUTGOING / STORE_BYTES take a packed source operand (section
+//    1.1 encoding) naming the value. ADDR_SLOT leaves the slot address in
+//    hand 1 distance 0. VA_START expects the va_list address in h4.0 and
+//    stores SP_entry - 64 + named*8 through it.
+//
+// RET survives to the asm printer, which emits the jump through LR; PEI
+// needs isReturn to place the epilogue.
+//===----------------------------------------------------------------------===//
+
+class DAGGERPseudo<dag outs, dag ins, string asm> : Instruction {
+  let Namespace = "DAGGER";
+  let Size = 0;
+  let OutOperandList = outs;
+  let InOperandList = ins;
+  let AsmString = asm;
+  let isPseudo = 1;
+  let hasSideEffects = 1;
+  bits<64> Inst;
+}
+
+// --- CallLowering pseudos (selector-expanded) ---
+
+def CAPTURE_MAILBOX : DAGGERPseudo<(outs), (ins i64imm:$slot, variable_ops), "capture_mailbox"> {
+  let mayLoad = 1;
+}
+def CAPTURE_STACK : DAGGERPseudo<(outs), (ins i64imm:$off, variable_ops), "capture_stack"> {
+  let mayLoad = 1;
+}
+def PUBLISH_MAILBOX : DAGGERPseudo<(outs), (ins i64imm:$slot, variable_ops), "publish_mailbox"> {
+}
+def PUBLISH_STACK : DAGGERPseudo<(outs), (ins i64imm:$off, variable_ops), "publish_stack"> {
+  let mayStore = 1;
+}
+// ins: slot index (mailbox) or byte offset from frame SP (stack, kind=1),
+// kind (0 mailbox / 1 stack), byte offset in the byval copy, byte size;
+// variadic operand 0 is the byval copy frame index (capture) or the source
+// pointer vreg (publish).
+def CAPTURE_BYVAL : DAGGERPseudo<(outs),
+    (ins i64imm:$slot, i64imm:$kind, i64imm:$off, i64imm:$size,
+         variable_ops),
+    "capture_byval"> {
+  let mayLoad = 1;
+  let mayStore = 1;
+}
+def PUBLISH_BYVAL : DAGGERPseudo<(outs),
+    (ins i64imm:$slot, i64imm:$kind, i64imm:$off, i64imm:$size,
+         variable_ops),
+    "publish_byval"> {
+  let mayLoad = 1;
+  let mayStore = 1;
+}
+// Callee operand: global/external symbol (direct) or vreg (indirect).
+def CALL : DAGGERPseudo<(outs), (ins variable_ops), "call_pseudo"> {
+  let isCall = 1;
+}
+
+// Call-frame pseudos (PEI sizes the outgoing area from these; erased by
+// eliminateCallFramePseudoInstr since the call frame is reserved).
+let Defs = [SP], Uses = [SP] in {
+def ADJCALLSTACKDOWN : DAGGERPseudo<(outs),
+    (ins i64imm:$amt1, i64imm:$amt2), "adjcallstackdown">;
+def ADJCALLSTACKUP : DAGGERPseudo<(outs),
+    (ins i64imm:$amt1, i64imm:$amt2), "adjcallstackup">;
+}
+
+// --- Frame pseudos (eliminateFrameIndex-expanded) ---
+
+// LOAD_SLOT/STORE_SLOT carry an implicit operand naming the vreg whose
+// home slot they touch (use on load, def on the addend-0 store): this
+// keeps the value live for the selector's dead-def elimination and the
+// machine verifier, since consumer templates read the slot, not the vreg.
+def LOAD_SLOT : DAGGERPseudo<(outs),
+    (ins i64imm:$fi, i64imm:$addend, variable_ops), "load_slot"> {
+  let mayLoad = 1;
+}
+def STORE_SLOT : DAGGERPseudo<(outs),
+    (ins i64imm:$fi, i64imm:$addend, i64imm:$src, variable_ops),
+    "store_slot"> {
+  let mayStore = 1;
+}
+def LOAD_INCOMING : DAGGERPseudo<(outs), (ins i64imm:$fi, i64imm:$off),
+                                 "load_incoming"> {
+  let mayLoad = 1;
+}
+def STORE_OUTGOING : DAGGERPseudo<(outs),
+    (ins i64imm:$fi, i64imm:$off, i64imm:$src), "store_outgoing"> {
+  let mayStore = 1;
+}
+def ADDR_SLOT : DAGGERPseudo<(outs), (ins i64imm:$fi, i64imm:$addend),
+                             "addr_slot">;
+def STORE_BYTES : DAGGERPseudo<(outs),
+    (ins i64imm:$fi, i64imm:$addend, i64imm:$size, i64imm:$src),
+    "store_bytes"> {
+  let mayStore = 1;
+}
+def VA_START : DAGGERPseudo<(outs), (ins i64imm:$fi, i64imm:$named),
+                            "va_start"> {
+  let mayStore = 1;
+}
+
+def RET : DAGGERPseudo<(outs), (ins), "ret_pseudo"> {
+  let isReturn = 1;
+  let isTerminator = 1;
+  let isBranch = 1;
+  let isIndirectBranch = 1;
+}

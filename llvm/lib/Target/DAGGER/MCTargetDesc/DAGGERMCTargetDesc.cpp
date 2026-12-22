@@ -46,7 +46,7 @@ static MCInstrInfo *createDAGGERMCInstrInfo() {
 
 static MCRegisterInfo *createDAGGERMCRegisterInfo(const Triple &TT) {
   MCRegisterInfo *X = new MCRegisterInfo();
-  InitDAGGERMCRegisterInfo(X, DAGGER::DUMMY);
+  InitDAGGERMCRegisterInfo(X, DAGGER::LR);
   return X;
 }
 

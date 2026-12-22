@@ -16,132 +16,423 @@ class DAGGERInst<int size, dag outs, dag ins, string asm> : Instruction {
   bits<64> Inst;
 }
 
-def SETF : DAGGERInst<2, (outs), (ins i64imm:$op0), "setf">;
-def PAD : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1), "pad">;
-def LDOP16 : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "ldop">;
-def STOP16 : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "stop">;
-def CADD : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1), "cadd">;
-def CSUB : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1), "csub">;
-def CAND : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1), "cand">;
-def COR : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1), "cor">;
-def CXOR : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1), "cxor">;
-def CSLL : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1), "csll">;
-def CSRL : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1), "csrl">;
-def CSRA : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1), "csra">;
-def BRS_NZ : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1), "brs.nz">;
-def TAP_S : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1), "tap.s">;
-def RDTLS : DAGGERInst<2, (outs), (ins i64imm:$op0), "rdtls">;
-def RDLANE : DAGGERInst<2, (outs), (ins i64imm:$op0), "rdlane">;
-def RDPC : DAGGERInst<2, (outs), (ins i64imm:$op0), "rdpc">;
-def RDCURSOR : DAGGERInst<2, (outs), (ins i64imm:$op0), "rdcursor">;
-def BRS_Z : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1), "brs.z">;
-def ECALL16 : DAGGERInst<2, (outs), (ins ), "ecall">;
-def EBREAK16 : DAGGERInst<2, (outs), (ins ), "ebreak">;
-def TRET16 : DAGGERInst<2, (outs), (ins ), "tret">;
-def PUSH16 : DAGGERInst<2, (outs), (ins i64imm:$op0), "push">;
-def POP16 : DAGGERInst<2, (outs), (ins i64imm:$op0), "pop">;
-def ADD32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "add">;
-def SUB32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "sub">;
-def AND32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "and">;
-def OR32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "or">;
-def XOR32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "xor">;
-def SLL32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "sll">;
-def SRL32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "srl">;
-def SRA32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "sra">;
-def SLT32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "slt">;
-def SLTU32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "sltu">;
-def SEL32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "sel">;
-def ADDI32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "addi">;
-def ANDI32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "andi">;
-def ORI32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "ori">;
-def XORI32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "xori">;
-def SLLI32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "slli">;
-def SRLI32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "srli">;
-def SRAI32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "srai">;
-def SLTI32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "slti">;
-def SLTIU32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "sltiu">;
-def SELI32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "seli">;
-def BRZ : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1), "brz">;
-def BRNZ : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1), "brnz">;
-def CALL32 : DAGGERInst<4, (outs), (ins i64imm:$op0), "call">;
-def LDOPX : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4, i64imm:$op5, i64imm:$op6), "ldop.x">;
-def STOPX : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4), "stop.x">;
-def FENCE32 : DAGGERInst<4, (outs), (ins ), "fence">;
-def ECALL32 : DAGGERInst<4, (outs), (ins ), "ecall">;
-def EBREAK32 : DAGGERInst<4, (outs), (ins ), "ebreak">;
-def TRET32 : DAGGERInst<4, (outs), (ins ), "tret">;
-def PUSH32 : DAGGERInst<4, (outs), (ins i64imm:$op0), "push">;
-def POP32 : DAGGERInst<4, (outs), (ins i64imm:$op0), "pop">;
-def ADD48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "add">;
-def SUB48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "sub">;
-def AND48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "and">;
-def OR48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "or">;
-def XOR48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "xor">;
-def SLL48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "sll">;
-def SRL48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "srl">;
-def SRA48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "sra">;
-def SLT48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "slt">;
-def SLTU48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "sltu">;
-def MUL : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "mul">;
-def MULH : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "mulh">;
-def MULHU : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "mulhu">;
-def MULHSU : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "mulhsu">;
-def DIV : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "div">;
-def DIVU : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "divu">;
-def REM : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "rem">;
-def REMU : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "remu">;
-def SEL_C : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "sel.c">;
-def ADDI48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "addi">;
-def ANDI48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "andi">;
-def ORI48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "ori">;
-def XORI48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "xori">;
-def SLLI48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "slli">;
-def SRLI48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "srli">;
-def SRAI48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "srai">;
-def SLTI48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "slti">;
-def SLTIU48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "sltiu">;
-def SELI48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "seli">;
-def FADD : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4), "fadd">;
-def FSUB : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4), "fsub">;
-def FMUL : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4), "fmul">;
-def FDIV : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4), "fdiv">;
-def FSQRT : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4), "fsqrt">;
-def FMIN : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4), "fmin">;
-def FMAX : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4), "fmax">;
-def FEQ : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "feq">;
-def FLT : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "flt">;
-def FLE : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "fle">;
-def FCVT_W_D : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "fcvt.w.d">;
-def FCVT_WU_D : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "fcvt.wu.d">;
-def FCVT_D_W : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "fcvt.d.w">;
-def FCVT_D_WU : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "fcvt.d.wu">;
-def FCVT_S_D : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "fcvt.s.d">;
-def FCVT_D_S : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "fcvt.d.s">;
-def FMV_D : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "fmv.d">;
-def FMA_C : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4), "fma.c">;
-def FSEL_C : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4), "fsel.c">;
-def FMA : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4), "fma">;
-def SEL3 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4), "sel3">;
-def BEQ : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "beq">;
-def BNE : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "bne">;
-def BLT : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "blt">;
-def BGE : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "bge">;
-def BLTU : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "bltu">;
-def BGEU : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "bgeu">;
-def JMP48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1), "jmp">;
-def CALLR48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1), "callr">;
-def LI48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "li">;
-def LI64 : DAGGERInst<8, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "li">;
-def PFCONF : DAGGERInst<8, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4, i64imm:$op5, i64imm:$op6), "pfconf">;
-def JMPX : DAGGERInst<8, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "jmp.x">;
-def CALLX : DAGGERInst<8, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "call.x">;
-def ECALL64 : DAGGERInst<8, (outs), (ins ), "ecall">;
-def EBREAK64 : DAGGERInst<8, (outs), (ins ), "ebreak">;
-def FENCE64 : DAGGERInst<8, (outs), (ins ), "fence">;
-def TRET64 : DAGGERInst<8, (outs), (ins ), "tret">;
-def SETTLS : DAGGERInst<8, (outs), (ins i64imm:$op0), "settls">;
-def SETSP : DAGGERInst<8, (outs), (ins i64imm:$op0), "setsp">;
-def SETLR : DAGGERInst<8, (outs), (ins i64imm:$op0), "setlr">;
-def RDCSR : DAGGERInst<8, (outs), (ins i64imm:$op0, i64imm:$op1), "rdcsr">;
-def WRCSR : DAGGERInst<8, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "wrcsr">;
-def LDESC : DAGGERInst<8, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "ldesc">;
+def SETF : DAGGERInst<2, (outs), (ins i64imm:$op0), "setf"> {
+  let hasSideEffects = 1;
+}
+def PAD : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1), "pad"> {
+  let hasSideEffects = 1;
+}
+def LDOP16 : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "ldop"> {
+  let hasSideEffects = 1;
+  let mayLoad = 1;
+}
+def STOP16 : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "stop"> {
+  let hasSideEffects = 1;
+  let mayStore = 1;
+}
+def CADD : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1), "cadd"> {
+  let hasSideEffects = 1;
+}
+def CSUB : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1), "csub"> {
+  let hasSideEffects = 1;
+}
+def CAND : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1), "cand"> {
+  let hasSideEffects = 1;
+}
+def COR : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1), "cor"> {
+  let hasSideEffects = 1;
+}
+def CXOR : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1), "cxor"> {
+  let hasSideEffects = 1;
+}
+def CSLL : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1), "csll"> {
+  let hasSideEffects = 1;
+}
+def CSRL : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1), "csrl"> {
+  let hasSideEffects = 1;
+}
+def CSRA : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1), "csra"> {
+  let hasSideEffects = 1;
+}
+def BRS_NZ : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1), "brs.nz"> {
+  let hasSideEffects = 1;
+  let isBranch = 1;
+  let isTerminator = 1;
+}
+def TAP_S : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1), "tap.s"> {
+  let hasSideEffects = 1;
+}
+def RDTLS : DAGGERInst<2, (outs), (ins i64imm:$op0), "rdtls"> {
+  let hasSideEffects = 1;
+}
+def RDLANE : DAGGERInst<2, (outs), (ins i64imm:$op0), "rdlane"> {
+  let hasSideEffects = 1;
+}
+def RDPC : DAGGERInst<2, (outs), (ins i64imm:$op0), "rdpc"> {
+  let hasSideEffects = 1;
+}
+def RDCURSOR : DAGGERInst<2, (outs), (ins i64imm:$op0), "rdcursor"> {
+  let hasSideEffects = 1;
+}
+def BRS_Z : DAGGERInst<2, (outs), (ins i64imm:$op0, i64imm:$op1), "brs.z"> {
+  let hasSideEffects = 1;
+  let isBranch = 1;
+  let isTerminator = 1;
+}
+def ECALL16 : DAGGERInst<2, (outs), (ins ), "ecall"> {
+  let hasSideEffects = 1;
+}
+def EBREAK16 : DAGGERInst<2, (outs), (ins ), "ebreak"> {
+  let hasSideEffects = 1;
+}
+def TRET16 : DAGGERInst<2, (outs), (ins ), "tret"> {
+  let hasSideEffects = 1;
+}
+def PUSH16 : DAGGERInst<2, (outs), (ins i64imm:$op0), "push"> {
+  let hasSideEffects = 1;
+}
+def POP16 : DAGGERInst<2, (outs), (ins i64imm:$op0), "pop"> {
+  let hasSideEffects = 1;
+}
+def ADD32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "add"> {
+  let hasSideEffects = 1;
+}
+def SUB32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "sub"> {
+  let hasSideEffects = 1;
+}
+def AND32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "and"> {
+  let hasSideEffects = 1;
+}
+def OR32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "or"> {
+  let hasSideEffects = 1;
+}
+def XOR32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "xor"> {
+  let hasSideEffects = 1;
+}
+def SLL32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "sll"> {
+  let hasSideEffects = 1;
+}
+def SRL32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "srl"> {
+  let hasSideEffects = 1;
+}
+def SRA32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "sra"> {
+  let hasSideEffects = 1;
+}
+def SLT32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "slt"> {
+  let hasSideEffects = 1;
+}
+def SLTU32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "sltu"> {
+  let hasSideEffects = 1;
+}
+def SEL32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "sel"> {
+  let hasSideEffects = 1;
+}
+def ADDI32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "addi"> {
+  let hasSideEffects = 1;
+}
+def ANDI32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "andi"> {
+  let hasSideEffects = 1;
+}
+def ORI32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "ori"> {
+  let hasSideEffects = 1;
+}
+def XORI32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "xori"> {
+  let hasSideEffects = 1;
+}
+def SLLI32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "slli"> {
+  let hasSideEffects = 1;
+}
+def SRLI32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "srli"> {
+  let hasSideEffects = 1;
+}
+def SRAI32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "srai"> {
+  let hasSideEffects = 1;
+}
+def SLTI32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "slti"> {
+  let hasSideEffects = 1;
+}
+def SLTIU32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "sltiu"> {
+  let hasSideEffects = 1;
+}
+def SELI32 : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "seli"> {
+  let hasSideEffects = 1;
+}
+def BRZ : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1), "brz"> {
+  let hasSideEffects = 1;
+  let isBranch = 1;
+  let isTerminator = 1;
+}
+def BRNZ : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1), "brnz"> {
+  let hasSideEffects = 1;
+  let isBranch = 1;
+  let isTerminator = 1;
+}
+def CALL32 : DAGGERInst<4, (outs), (ins i64imm:$op0), "call"> {
+  let hasSideEffects = 1;
+  let isCall = 1;
+}
+def LDOPX : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4, i64imm:$op5, i64imm:$op6), "ldop.x"> {
+  let hasSideEffects = 1;
+  let mayLoad = 1;
+}
+def STOPX : DAGGERInst<4, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4), "stop.x"> {
+  let hasSideEffects = 1;
+  let mayStore = 1;
+}
+def FENCE32 : DAGGERInst<4, (outs), (ins ), "fence"> {
+  let hasSideEffects = 1;
+}
+def ECALL32 : DAGGERInst<4, (outs), (ins ), "ecall"> {
+  let hasSideEffects = 1;
+}
+def EBREAK32 : DAGGERInst<4, (outs), (ins ), "ebreak"> {
+  let hasSideEffects = 1;
+}
+def TRET32 : DAGGERInst<4, (outs), (ins ), "tret"> {
+  let hasSideEffects = 1;
+}
+def PUSH32 : DAGGERInst<4, (outs), (ins i64imm:$op0), "push"> {
+  let hasSideEffects = 1;
+}
+def POP32 : DAGGERInst<4, (outs), (ins i64imm:$op0), "pop"> {
+  let hasSideEffects = 1;
+}
+def ADD48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "add"> {
+  let hasSideEffects = 1;
+}
+def SUB48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "sub"> {
+  let hasSideEffects = 1;
+}
+def AND48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "and"> {
+  let hasSideEffects = 1;
+}
+def OR48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "or"> {
+  let hasSideEffects = 1;
+}
+def XOR48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "xor"> {
+  let hasSideEffects = 1;
+}
+def SLL48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "sll"> {
+  let hasSideEffects = 1;
+}
+def SRL48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "srl"> {
+  let hasSideEffects = 1;
+}
+def SRA48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "sra"> {
+  let hasSideEffects = 1;
+}
+def SLT48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "slt"> {
+  let hasSideEffects = 1;
+}
+def SLTU48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "sltu"> {
+  let hasSideEffects = 1;
+}
+def MUL : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "mul"> {
+  let hasSideEffects = 1;
+}
+def MULH : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "mulh"> {
+  let hasSideEffects = 1;
+}
+def MULHU : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "mulhu"> {
+  let hasSideEffects = 1;
+}
+def MULHSU : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "mulhsu"> {
+  let hasSideEffects = 1;
+}
+def DIV : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "div"> {
+  let hasSideEffects = 1;
+}
+def DIVU : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "divu"> {
+  let hasSideEffects = 1;
+}
+def REM : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "rem"> {
+  let hasSideEffects = 1;
+}
+def REMU : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "remu"> {
+  let hasSideEffects = 1;
+}
+def SEL_C : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "sel.c"> {
+  let hasSideEffects = 1;
+}
+def ADDI48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "addi"> {
+  let hasSideEffects = 1;
+}
+def ANDI48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "andi"> {
+  let hasSideEffects = 1;
+}
+def ORI48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "ori"> {
+  let hasSideEffects = 1;
+}
+def XORI48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "xori"> {
+  let hasSideEffects = 1;
+}
+def SLLI48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "slli"> {
+  let hasSideEffects = 1;
+}
+def SRLI48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "srli"> {
+  let hasSideEffects = 1;
+}
+def SRAI48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "srai"> {
+  let hasSideEffects = 1;
+}
+def SLTI48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "slti"> {
+  let hasSideEffects = 1;
+}
+def SLTIU48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "sltiu"> {
+  let hasSideEffects = 1;
+}
+def SELI48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "seli"> {
+  let hasSideEffects = 1;
+}
+def FADD : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4), "fadd"> {
+  let hasSideEffects = 1;
+}
+def FSUB : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4), "fsub"> {
+  let hasSideEffects = 1;
+}
+def FMUL : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4), "fmul"> {
+  let hasSideEffects = 1;
+}
+def FDIV : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4), "fdiv"> {
+  let hasSideEffects = 1;
+}
+def FSQRT : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4), "fsqrt"> {
+  let hasSideEffects = 1;
+}
+def FMIN : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4), "fmin"> {
+  let hasSideEffects = 1;
+}
+def FMAX : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4), "fmax"> {
+  let hasSideEffects = 1;
+}
+def FEQ : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "feq"> {
+  let hasSideEffects = 1;
+}
+def FLT : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "flt"> {
+  let hasSideEffects = 1;
+}
+def FLE : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "fle"> {
+  let hasSideEffects = 1;
+}
+def FCVT_W_D : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "fcvt.w.d"> {
+  let hasSideEffects = 1;
+}
+def FCVT_WU_D : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "fcvt.wu.d"> {
+  let hasSideEffects = 1;
+}
+def FCVT_D_W : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "fcvt.d.w"> {
+  let hasSideEffects = 1;
+}
+def FCVT_D_WU : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "fcvt.d.wu"> {
+  let hasSideEffects = 1;
+}
+def FCVT_S_D : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "fcvt.s.d"> {
+  let hasSideEffects = 1;
+}
+def FCVT_D_S : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "fcvt.d.s"> {
+  let hasSideEffects = 1;
+}
+def FMV_D : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "fmv.d"> {
+  let hasSideEffects = 1;
+}
+def FMA_C : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4), "fma.c"> {
+  let hasSideEffects = 1;
+}
+def FSEL_C : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4), "fsel.c"> {
+  let hasSideEffects = 1;
+}
+def FMA : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4), "fma"> {
+  let hasSideEffects = 1;
+}
+def SEL3 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4), "sel3"> {
+  let hasSideEffects = 1;
+}
+def BEQ : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "beq"> {
+  let hasSideEffects = 1;
+  let isBranch = 1;
+  let isTerminator = 1;
+}
+def BNE : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "bne"> {
+  let hasSideEffects = 1;
+  let isBranch = 1;
+  let isTerminator = 1;
+}
+def BLT : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "blt"> {
+  let hasSideEffects = 1;
+  let isBranch = 1;
+  let isTerminator = 1;
+}
+def BGE : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "bge"> {
+  let hasSideEffects = 1;
+  let isBranch = 1;
+  let isTerminator = 1;
+}
+def BLTU : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "bltu"> {
+  let hasSideEffects = 1;
+  let isBranch = 1;
+  let isTerminator = 1;
+}
+def BGEU : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3), "bgeu"> {
+  let hasSideEffects = 1;
+  let isBranch = 1;
+  let isTerminator = 1;
+}
+def JMP48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1), "jmp"> {
+  let hasSideEffects = 1;
+  let isBranch = 1;
+  let isTerminator = 1;
+  let isIndirectBranch = 1;
+}
+def CALLR48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1), "callr"> {
+  let hasSideEffects = 1;
+  let isCall = 1;
+}
+def LI48 : DAGGERInst<6, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "li"> {
+  let hasSideEffects = 1;
+}
+def LI64 : DAGGERInst<8, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "li"> {
+  let hasSideEffects = 1;
+}
+def PFCONF : DAGGERInst<8, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, i64imm:$op3, i64imm:$op4, i64imm:$op5, i64imm:$op6), "pfconf"> {
+  let hasSideEffects = 1;
+}
+def JMPX : DAGGERInst<8, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "jmp.x"> {
+  let hasSideEffects = 1;
+  let isBranch = 1;
+  let isTerminator = 1;
+  let isIndirectBranch = 1;
+}
+def CALLX : DAGGERInst<8, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "call.x"> {
+  let hasSideEffects = 1;
+  let isCall = 1;
+}
+def ECALL64 : DAGGERInst<8, (outs), (ins ), "ecall"> {
+  let hasSideEffects = 1;
+}
+def EBREAK64 : DAGGERInst<8, (outs), (ins ), "ebreak"> {
+  let hasSideEffects = 1;
+}
+def FENCE64 : DAGGERInst<8, (outs), (ins ), "fence"> {
+  let hasSideEffects = 1;
+}
+def TRET64 : DAGGERInst<8, (outs), (ins ), "tret"> {
+  let hasSideEffects = 1;
+}
+def SETTLS : DAGGERInst<8, (outs), (ins i64imm:$op0), "settls"> {
+  let hasSideEffects = 1;
+}
+def SETSP : DAGGERInst<8, (outs), (ins i64imm:$op0), "setsp"> {
+  let hasSideEffects = 1;
+}
+def SETLR : DAGGERInst<8, (outs), (ins i64imm:$op0), "setlr"> {
+  let hasSideEffects = 1;
+}
+def RDCSR : DAGGERInst<8, (outs), (ins i64imm:$op0, i64imm:$op1), "rdcsr"> {
+  let hasSideEffects = 1;
+}
+def WRCSR : DAGGERInst<8, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "wrcsr"> {
+  let hasSideEffects = 1;
+}
+def LDESC : DAGGERInst<8, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "ldesc"> {
+  let hasSideEffects = 1;
+}
