@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// Phase 4 stages 4a-4b (docs/design/phase4-allocation.md sections 2-4, 7.1):
+// Phase 4 stages 4a-4d (docs/design/phase4-allocation.md sections 2-6, 7.1):
 // the selector emits virtual DAGGER pseudos (VOP) carrying operation +
 // virtual operands + chain-affinity/descriptor-ordinal constraints, and
 // the allocator machine pass assigns fiber/hand/sequence and encodes
@@ -124,7 +124,8 @@ bool allocStatsEnabled();
 // mode / class 0 for bisection; descriptor scheduling still applies.
 bool contractEnabled();
 // 0 = none, 1 = corrupt distance, 2 = corrupt phase order,
-// 3 = corrupt a contract field (dep/class/link/reuse offset).
+// 3 = corrupt a contract field (dep/class/link/reuse offset),
+// 4 = corrupt a remote operand lane (stage 4d).
 // Test hook proving the checkers fire (design section 7.2).
 int allocCorruptMode();
 

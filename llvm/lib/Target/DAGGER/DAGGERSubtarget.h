@@ -44,11 +44,15 @@ class DAGGERSubtarget : public DAGGERGenSubtargetInfo {
   std::unique_ptr<RegisterBankInfo> RegBankInfo;
 
 public:
-  // Implemented lane count assumed by MC validation; +lanesN narrows it.
-  unsigned LaneLimit = 8;
+  // Implemented lane count assumed by MC validation; +lanesN narrows
+  // it. SubtargetFeature values max-combine into this field, so the
+  // default is 0 = encoding maximum 8 (allocator interprets), as
+  // with FiberBudget below; an initial 8 would make +lanesN a no-op
+  // in codegen (stage 4d).
   // Fiber registers per lane the allocator may use (ruling D3).
   // SubtargetFeature values max-combine into this field, so the
   // default is 0 = encoding maximum 32 (allocator interprets).
+  unsigned LaneLimit = 0;
   unsigned FiberBudget = 0;
 
   DAGGERSubtarget(const Triple &TT, StringRef CPU, StringRef FS,
