@@ -75,6 +75,10 @@ enum VOpKind : int64_t {
   VK_PUBLISH_STACK = 16, // src; aux = outgoing stack byte offset
   VK_BRCOND = 17,        // cond; extras = true block, false block
   VK_BRIND = 18,         // target
+  // Stage 4e allocator-synthesised nodes (never selector-emitted):
+  VK_STREAMCFG = 19,     // srcs = stream base values; region config
+  VK_STREAMPOP = 20,     // no operands; POP region window shift
+  VK_PREFETCH = 21,      // src = address; kind=3 one-off descriptor
 };
 
 inline constexpr int64_t VFlagVarLatency = 1 << 16;
@@ -83,7 +87,8 @@ inline constexpr int64_t VFlagChainable = 1 << 17;
 inline bool vopHasDst(int64_t Kind) {
   return Kind != VK_STORE && Kind != VK_PUBLISH &&
          Kind != VK_PUBLISH_STACK && Kind != VK_BRCOND &&
-         Kind != VK_BRIND;
+         Kind != VK_BRIND && Kind != VK_STREAMCFG &&
+         Kind != VK_STREAMPOP && Kind != VK_PREFETCH;
 }
 inline unsigned vopNumSrcs(int64_t Kind) {
   switch (Kind) {
@@ -102,6 +107,7 @@ inline unsigned vopNumSrcs(int64_t Kind) {
   case VK_PUBLISH_STACK:
   case VK_BRCOND:
   case VK_BRIND:
+  case VK_PREFETCH:
     return 1;
   case VK_BINOP:
   case VK_FP_BINOP:
@@ -123,9 +129,14 @@ bool allocStatsEnabled();
 // alias classes, reuse). -dagger-alloc-contract=off forces unknown
 // mode / class 0 for bisection; descriptor scheduling still applies.
 bool contractEnabled();
+// Stage 4e prefetch-stream emission (LDESC-first regions, PFCONF
+// singles, kind=3 one-offs). -dagger-alloc-streams=off is the
+// bisection flag; -dagger-alloc=off baseline never emits streams.
+bool streamsEnabled();
 // 0 = none, 1 = corrupt distance, 2 = corrupt phase order,
 // 3 = corrupt a contract field (dep/class/link/reuse offset),
-// 4 = corrupt a remote operand lane (stage 4d).
+// 4 = corrupt a remote operand lane (stage 4d),
+// 5 = corrupt capture order, 6 = corrupt a stream field (stage 4e).
 // Test hook proving the checkers fire (design section 7.2).
 int allocCorruptMode();
 

@@ -433,6 +433,9 @@ def RDCSR : DAGGERInst<8, (outs), (ins i64imm:$op0, i64imm:$op1), "rdcsr"> {
 def WRCSR : DAGGERInst<8, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "wrcsr"> {
   let hasSideEffects = 1;
 }
-def LDESC : DAGGERInst<8, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2), "ldesc"> {
+// LDESC templates ride as extra immediate operands after the header
+// operands (abs, src, cnt-1), mirroring the MCInst convention the
+// code emitter and printer already implement (stage 4e emission).
+def LDESC : DAGGERInst<8, (outs), (ins i64imm:$op0, i64imm:$op1, i64imm:$op2, variable_ops), "ldesc"> {
   let hasSideEffects = 1;
 }

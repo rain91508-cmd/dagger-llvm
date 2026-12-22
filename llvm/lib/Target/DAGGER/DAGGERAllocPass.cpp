@@ -1,4 +1,4 @@
-//===-- DAGGERAllocPass.cpp - Phase 4 stage 4d allocator -----*- C++ -*-===//
+//===-- DAGGERAllocPass.cpp - Phase 4 stage 4e allocator -----*- C++ -*-===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -6,9 +6,10 @@
 //
 //===----------------------------------------------------------------------===//
 // CFG-wide allocation (docs/design/phase4-allocation.md sections
-// 2-6, 7.1 stage 4d; stage 4a intra-block allocation widened
+// 2-6, 7.1 stage 4e; stage 4a intra-block allocation widened
 // across blocks in 4b, memory-contract selection added in 4c,
-// multi-lane partitioning added in 4d).
+// multi-lane partitioning added in 4d, prefetch-stream emission
+// added in 4e).
 // Input: virtual DAGGER pseudos (VOP, phis as PHI) from the
 // selector. Segments (maximal VOP runs) are separated by skeleton
 // template gaps (calls, s128/vararg/byval templates, unconditional
@@ -46,7 +47,22 @@
 // with consumers gated on contract resolution inputs. Descriptor
 // allocation order is identical in both schedules, so dep distances
 // and links computed from the first remain exact in the second.
-// Fallback is layered value -> block -> function (ruling D2);
+// Stage 4e adds compiler-configured prefetch streams (section 6.2,
+// ruling D9): machine-level affine loop analysis in the allocator
+// (no SCEV/LoopAccessAnalysis survives the GISel pipeline to this
+// pass, and the selector discards IR load identity), LDESC-first
+// region configuration with PFCONF for singles and unrelated bases,
+// PUSH/POP window discipline with edge-split POPs on shared exits,
+// trigger stream fields on demand loads, and kind=3 one-off
+// prefetches where an address is known a segment before its demand
+// load. Restraint is proof-shaped: only affine patterns with a
+// proven trip count (or a known-size global object) over ranges the
+// program could legitimately touch, above trip/footprint
+// thresholds, never volatile/MMIO or frame-resident. Sail is
+// functional: stream benefit is not measurable there, only
+// correctness (checked trigger/granularity state) and emission
+// cost. Fallback is layered value -> block -> function (ruling D2),
+// with stream-plan removal as the first escalation step;
 // -dagger-alloc=off keeps the permanent memory-home baseline.
 // Distance/ordinal checkers re-walk every emitted segment from its
 // agreed entry state and verify exit agreement across the CFG; a
@@ -66,6 +82,8 @@
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalAlias.h"
+#include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/Module.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
@@ -95,7 +113,8 @@ static cl::opt<bool> AllocDumpDag(
     "dagger-alloc-dump-dag", cl::init(false),
     cl::desc("Dump segment DAGs for lane cut-vs-k measurement (4d)"));
 enum CorruptKind { CorruptNone, CorruptDistance, CorruptOrdinal,
-                   CorruptContract, CorruptLane, CorruptCapture };
+                   CorruptContract, CorruptLane, CorruptCapture,
+                   CorruptStream };
 static cl::opt<CorruptKind> AllocCorrupt(
     "dagger-alloc-corrupt", cl::init(CorruptNone),
     cl::desc("Test hook: corrupt emitted segment to prove checkers fire"),
@@ -108,7 +127,10 @@ static cl::opt<CorruptKind> AllocCorrupt(
                           "corrupt one remote-operand lane (stage 4d)"),
                clEnumValN(CorruptCapture, "capture",
                           "move one mailbox capture after a lane-0 "
-                          "hand-0 write (capture-slot shift)")));
+                          "hand-0 write (capture-slot shift)"),
+               clEnumValN(CorruptStream, "stream",
+                          "corrupt one trigger stream field / LDESC "
+                          "template (stage 4e)")));
 static cl::opt<unsigned> AllocLanes(
     "dagger-alloc-lanes", cl::init(2),
     cl::desc("DAGGER stage 4d lane count (default 2, ruling D8; "
@@ -120,6 +142,29 @@ static cl::opt<ContractModeKind> AllocContract(
     cl::values(clEnumValN(ContractOff, "off",
                           "unknown-mode/class-0 bisection"),
                clEnumValN(ContractOn, "on", "contract selection")));
+enum StreamsModeKind { StreamsOff, StreamsOn };
+static cl::opt<StreamsModeKind> AllocStreams(
+    "dagger-alloc-streams", cl::init(StreamsOn),
+    cl::desc("DAGGER stage 4e prefetch-stream emission"),
+    cl::values(clEnumValN(StreamsOff, "off",
+                          "no stream configuration (bisection)"),
+               clEnumValN(StreamsOn, "on", "stream emission (D9)")));
+// Restraint thresholds (section 6.2: set from corpus data, not
+// guessed). Corpus census at stage 4e: affine constant-trip loops
+// are mem.c 32/64/50 iterations over 128/128/64/50-byte footprints;
+// unknown-trip byte loops (string/libc) decline on range proof, not
+// threshold. A single-stream region costs 12 bytes (PUSH+PFCONF+
+// POP) and an LDESC region 10+8n; trip >= 16 keeps configuration
+// under one byte per covered element for a single stream, and
+// footprint >= 64 bytes (one cache line) keeps the configured
+// pattern from describing less than a line of traffic. Both are
+// flags so the census can be re-run at other thresholds.
+static cl::opt<unsigned> AllocStreamMinTrip(
+    "dagger-alloc-stream-min-trip", cl::init(16),
+    cl::desc("DAGGER stage 4e minimum proven trip count for a stream"));
+static cl::opt<unsigned> AllocStreamMinFootprint(
+    "dagger-alloc-stream-min-footprint", cl::init(64),
+    cl::desc("DAGGER stage 4e minimum pattern footprint in bytes"));
 
 namespace llvm {
 namespace daggeralloc {
@@ -127,6 +172,9 @@ bool allocEnabled() { return AllocMode != AllocOff; }
 bool allocStatsEnabled() { return AllocStats; }
 bool contractEnabled() {
   return AllocMode != AllocOff && AllocContract == ContractOn;
+}
+bool streamsEnabled() {
+  return AllocMode != AllocOff && AllocStreams == StreamsOn;
 }
 int allocCorruptMode() { return int(AllocCorrupt); }
 } // namespace daggeralloc
@@ -181,13 +229,28 @@ struct Stats {
   long CutMilli = 0, ImbalanceCenti = 0, LaneLoad0Centi = 0;
   long LaneLoad1Centi = 0, LaneLoadOtherCenti = 0, LanesUsedMax = 0;
   long LaneActivity = 0;
+  // Stage 4e stream statistics. Candidates are affine load patterns
+  // identified before restraint; declines classify the restraint or
+  // shape reason a candidate (or region) was not configured.
+  long StreamCandidates = 0, StreamRegions = 0, Streams = 0;
+  long StreamTriggers = 0, StreamLdesc = 0, StreamPfconf = 0;
+  long StreamPush = 0, StreamPop = 0, StreamSparse = 0;
+  long StreamKind3 = 0, StreamConfigBytes = 0, StreamConfigInsns = 0;
+  long StreamSplitEdges = 0, StreamFallback = 0;
+  long StreamCheckerRejected = 0, StreamLoops = 0;
+  long StreamDeclineVolatile = 0, StreamDeclineFrame = 0;
+  long StreamDeclineUnknownTrip = 0, StreamDeclineShortTrip = 0;
+  long StreamDeclineFootprint = 0, StreamDeclineNonaffine = 0;
+  long StreamDeclineShape = 0, StreamDeclineWindow = 0;
+  long StreamDeclineBase = 0, StreamDeclineStride = 0;
+  long StreamDeclineStoreOnly = 0;
 };
 
 struct Node {
   int Idx = 0; // original index in segment
   int64_t Kind = 0, Aux = 0, Imm = 0;
   Register Dst;
-  SmallVector<Register, 3> Srcs;
+  SmallVector<Register, 8> Srcs; // config nodes carry several bases
   std::optional<MachineOperand> Extra;  // LIADDR global / FRAMEADDR FI / BRCOND true
   std::optional<MachineOperand> Extra2; // BRCOND false block
   bool RematClone = false;              // synthesised rematerialisation node
@@ -207,6 +270,10 @@ struct Node {
   SmallVector<int, 8> WalkNodes; // chained walk store nodes in segment
   int WalkLen = 0;
   bool Volatile = false;
+  // Stage 4e stream assignment: trigger load stream id (0 = none,
+  // window-relative at the trigger block), region/descriptor plan
+  // indices for synthetic config/pop nodes and trigger loads.
+  int StreamId = 0, StreamRegion = -1, StreamDesc = -1;
   unsigned Op() const { return unsigned(Aux & 0xFFFF); }
   bool varLatency() const { return Aux & VFlagVarLatency; }
   bool isMem() const { return Kind == VK_LOAD || Kind == VK_STORE; }
@@ -326,6 +393,46 @@ struct LoopInfo {
   std::set<MachineBasicBlock *> Blocks;
   SmallVector<MachineBasicBlock *, 4> Latches;
   int Depth = 0;
+};
+
+// Stage 4e stream plan (design section 6.2, isa-encoding.md
+// sections 7.7/7.10). One region per configured loop: config in the
+// preheader segment, POP on every edge leaving the region scope
+// (edge-split where the exit is shared), descriptors in window
+// slots 1..N at region entry. A descriptor's base is a register
+// value available in the config segment plus a static offset, or a
+// global object materialised there; LDESC templates carry the
+// offset from the group base, PFCONF bases are materialised
+// exactly. Trigger loads carry the window-relative id at their
+// block (outer regions renumber by inner region widths).
+struct StreamDescPlan {
+  int Slot = 0;          // 1..7 at region entry
+  int Form = 0;          // 0 affine 1D, 1 2D tiled
+  int64_t Stride = 0;    // signed byte stride (row stride for 2D)
+  int CountField = 0;    // value-1 encoding (section 7.7)
+  int Intent = 0;        // 0 demand, 1 read-for-ownership
+  int Bytes = 0;         // trigger element size (granularity)
+  Register BaseReg;      // base value register (config segment)
+  const GlobalValue *BaseGV = nullptr; // or global object base
+  int64_t BaseOff = 0;   // static offset from BaseReg/BaseGV
+  bool ViaLdesc = false; // configured by LDESC template, else PFCONF
+  int Trip = 0;          // proven iteration count covered
+  int64_t Footprint = 0; // pattern byte span covered
+  SmallVector<std::pair<int, int>, 4> Triggers; // (segment, node)
+};
+struct StreamRegionPlan {
+  int LoopIdx = -1;
+  MachineBasicBlock *Header = nullptr;
+  MachineBasicBlock *Preheader = nullptr;
+  int ConfigSeg = -1;
+  int N = 0; // window slots pushed (valid + sparse)
+  SmallVector<StreamDescPlan, 8> Descs;
+  SmallVector<int, 8> PopSegs;
+  bool UseLdesc = false;
+  Register GroupBaseReg;
+  const GlobalValue *GroupGV = nullptr;
+  int64_t GroupOff = 0;
+  long ConfigBytes = 0, ConfigInsns = 0;
 };
 
 // Stage 4c address provenance: the object an address value provably
@@ -480,6 +587,13 @@ inline int64_t descKeyStack(int Node) { return (int64_t(4) << 56) | Node; }
 inline int64_t descKeyRelayHome(int Value) {
   return (int64_t(5) << 56) | Value;
 }
+inline int64_t descKeyPrefetch(int Node) {
+  return (int64_t(6) << 56) | Node;
+}
+inline bool isStreamNode(const Node &N) {
+  return N.Kind == VK_STREAMCFG || N.Kind == VK_STREAMPOP ||
+         N.Kind == VK_PREFETCH;
+}
 
 struct Allocator {
   MachineFunction &MF;
@@ -499,6 +613,15 @@ struct Allocator {
   std::set<MachineBasicBlock *> FallbackBlocks;
   std::set<int> ForcedSingleSegs; // stage 4d lane fallback by segment
   unsigned LaneCount = 1;         // effective lanes (flag capped)
+  // Stage 4e stream plan for this attempt, plus edge-split state
+  // persisted across attempts by the pass driver (split blocks are
+  // real CFG blocks once created; the plan is rebuilt per attempt).
+  SmallVector<StreamRegionPlan, 8> StreamRegions;
+  bool StreamsPlanned = false;
+  SmallVector<std::pair<MachineBasicBlock *, MachineBasicBlock *>, 8>
+      NeedEdgeSplits;
+  std::set<MachineBasicBlock *> StreamPopBlocks;
+  std::map<MachineBasicBlock *, MachineBasicBlock *> StreamPopPred;
   int DummyFI = -1;
   // Stage 4c analysis state, rebuilt per fallback attempt.
   std::map<MachineBasicBlock *, std::set<MachineBasicBlock *>> Dom;
@@ -818,7 +941,7 @@ struct Allocator {
       return;
     int CP = 1;
     for (Node &N : S.Nodes)
-      if (!N.Dropped)
+      if (!N.Dropped && !isStreamNode(N))
         CP = std::max(CP, N.Level + N.Height);
     auto nodeWeight = [&](Node &N) {
       double Slack = double(CP - (N.Level + N.Height));
@@ -835,7 +958,7 @@ struct Allocator {
         ChainW[N.Chain] += nodeWeight(N);
         if (N.Kind == VK_CAPTURE)
           Pinned[N.Chain] = true; // mailbox is lane 0 (ABI v1)
-      } else if (!N.isMem()) {
+      } else if (!N.isMem() && !isStreamNode(N)) {
         Pinned0 += nodeWeight(N); // publish/branch: lane 0
       }
     }
@@ -878,8 +1001,8 @@ struct Allocator {
       std::map<int, int> Cons;
       for (int C : V.Consumers) {
         Node &CN = S.Nodes[C];
-        if (CN.Dropped || CN.isMem())
-          continue; // phase placement follows the source lane
+        if (CN.Dropped || CN.isMem() || isStreamNode(CN))
+          continue; // phase/config placement follows the source lane
         Cons[CN.Chain >= 0 ? CN.Chain : -1]++;
         E.LastConsIdx = std::max(E.LastConsIdx, C);
       }
@@ -1299,7 +1422,11 @@ struct Allocator {
           continue;
         if (CN.ChainPred != P.Idx)
           CrossFiber = true;
-        if (!CN.isMem() && nodeLane(S, CN) != ProdLane)
+        // Stream config/prefetch placement follows the source
+        // lane (descriptor window is global, section 7.10), so a
+        // stream consumer never forces a lane-0 export by itself.
+        if (!CN.isMem() && !isStreamNode(CN) &&
+            nodeLane(S, CN) != ProdLane)
           CrossLane = true;
       }
       if ((V.LiveOut || V.CrossIdx >= 0 || V.ExitUse) && ProdLane != 0)
@@ -2195,6 +2322,1360 @@ struct Allocator {
     }
   }
 
+  //=== Stage 4e prefetch-stream planning (section 6.2, D9) ===//
+  //
+  // Machine-level affine analysis in the allocator: the GISel
+  // pipeline preserves no SCEV/LoopAccessAnalysis to this pass and
+  // the selector discards IR load identity into VOPs, so induction
+  // variables, trip counts and affine address forms are
+  // reconstructed from the VOP DAG, phis and cross-value provenance
+  // the allocator already owns (the stage 4c precedent, ruling 74).
+  // The pattern class is deliberately narrower than LAA: single
+  // induction variable per dimension, constant step, constant
+  // bound, address = base + coeff*iv + const. Anything else is a
+  // restraint decline, never a guess: a stream descriptor is a
+  // claim about a range the program could legitimately touch.
+  //
+  // Regions are natural loops. Config executes in the preheader
+  // segment (unique outside predecessor of the header); POP
+  // executes on every edge leaving the region scope, edge-split
+  // where the exit predecessor branches conditionally (shared
+  // cleanup exits are the corpus norm, mem.c). Nested regions
+  // compose through the descriptor stack: a trigger id is the
+  // descriptor slot plus the widths of strictly inner active
+  // regions. Balance is verified by CFG depth dataflow before any
+  // node is synthesised, and again by the stream checker re-walk
+  // over the emitted instructions.
+  //
+  // Returns false when edge splits are needed: the driver splits
+  // the CFG and restarts the attempt (split blocks persist).
+
+  struct Induction {
+    int PhiIdx = -1;
+    Register PhiReg;
+    bool Pointer = false; // phi itself is the walking pointer
+    Register EntryReg;    // pointer entry value / index entry reg
+    bool EntryConst = false;
+    int64_t EntryVal = 0; // index initial value
+    int64_t Step = 0;     // per-iteration delta (bytes if Pointer)
+    Register NextReg;     // latch value register (phi + step)
+  };
+  struct AffineForm {
+    bool Ok = false;
+    Register BaseReg; // invariant base value (may be invalid)
+    const GlobalValue *BaseGV = nullptr;
+    bool FrameBase = false;
+    int64_t Coeff = 0;  // coefficient of the induction variable
+    int64_t Const = 0;  // static offset from base + coeff*iv
+    bool BaseOnly = false; // no induction term (base + const)
+  };
+
+  // Producer node/value for a register anywhere in the function.
+  bool producerOfReg(Register R, int &SegIdx, int &NodeIdx) {
+    for (Segment &S : Segments) {
+      int Vi = valueIdx(S, R);
+      if (Vi >= 0 && S.Values[Vi].Producer >= 0 &&
+          !S.Nodes[S.Values[Vi].Producer].Dropped) {
+        SegIdx = S.SegIdx;
+        NodeIdx = S.Values[Vi].Producer;
+        return true;
+      }
+    }
+    // Cross-block value: follow to its producer segment/node even
+    // when the register name differs per segment (rematerialised
+    // row-base values in nested loops).
+    auto It = CrossOfReg.find(R);
+    if (It != CrossOfReg.end()) {
+      CrossVal &CV = Cross[It->second];
+      // Phi cross values: the recorded producer is an incoming
+      // edge value, not the phi itself; following it would drop
+      // the loop-carried term (outer pointer phi in 2D nests).
+      if (CV.PhiIdx < 0 && CV.ProducerSeg >= 0 &&
+          CV.ProducerVal >= 0) {
+        Segment &PS = Segments[CV.ProducerSeg];
+        int Prod = PS.Values[CV.ProducerVal].Producer;
+        if (Prod >= 0 && !PS.Nodes[Prod].Dropped) {
+          SegIdx = CV.ProducerSeg;
+          NodeIdx = Prod;
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  bool constOfReg(Register R, int64_t &Val) {
+    int Si, Ni;
+    if (!producerOfReg(R, Si, Ni))
+      return false;
+    Node &N = Segments[Si].Nodes[Ni];
+    if (N.Kind == VK_LI) {
+      Val = N.Imm;
+      return true;
+    }
+    return false;
+  }
+  // Induction variables of a loop: header phis whose latch incoming
+  // value is phi + constant step. Index form (constant entry) and
+  // pointer form (register entry, byte step) both qualify.
+  SmallVector<Induction, 4> inductionsOf(LoopInfo &L) {
+    SmallVector<Induction, 4> Out;
+    for (int Pi = 0, E = Phis.size(); Pi < E; ++Pi) {
+      PhiInfo &Phi = Phis[Pi];
+      if (Phi.Block != L.Header)
+        continue;
+      Register EntryReg, LatchReg;
+      bool Shape = true;
+      for (auto &In : Phi.Incoming) {
+        if (L.Blocks.count(In.second)) {
+          if (LatchReg.isValid() && LatchReg != In.first)
+            Shape = false;
+          LatchReg = In.first;
+        } else {
+          if (EntryReg.isValid() && EntryReg != In.first)
+            Shape = false;
+          EntryReg = In.first;
+        }
+      }
+      if (!Shape || !EntryReg.isValid() || !LatchReg.isValid())
+        continue;
+      // Latch value must be phi + const (RIOP addi, or add of LI).
+      int Si, Ni;
+      if (!producerOfReg(LatchReg, Si, Ni))
+        continue;
+      Node &N = Segments[Si].Nodes[Ni];
+      int64_t Step = 0;
+      bool StepOk = false;
+      if (N.Kind == VK_RIOP && N.Op() == DAGGER::ADDI48 &&
+          N.Srcs[0] == Phi.Dst) {
+        Step = N.Imm;
+        StepOk = true;
+      } else if (N.Kind == VK_BINOP && N.Op() == DAGGER::ADD48) {
+        int64_t C;
+        if (N.Srcs[0] == Phi.Dst && constOfReg(N.Srcs[1], C)) {
+          Step = C;
+          StepOk = true;
+        } else if (N.Srcs[1] == Phi.Dst && constOfReg(N.Srcs[0], C)) {
+          Step = C;
+          StepOk = true;
+        }
+      }
+      if (!StepOk || Step == 0)
+        continue;
+      Induction Ind;
+      Ind.PhiIdx = Pi;
+      Ind.PhiReg = Phi.Dst;
+      Ind.Step = Step;
+      Ind.NextReg = LatchReg;
+      int64_t EntryVal;
+      if (constOfReg(EntryReg, EntryVal)) {
+        Ind.EntryConst = true;
+        Ind.EntryVal = EntryVal;
+        Ind.EntryReg = EntryReg;
+      } else {
+        Ind.Pointer = true;
+        Ind.EntryReg = EntryReg;
+      }
+      Out.push_back(Ind);
+    }
+    return Out;
+  }
+  // Trip count from an exit comparison against a constant bound.
+  // Selector compare shapes: SLT/SLTU binop, XORI 1 inversion,
+  // eq = SLTIU(sub,1), ne = SLTU(0,sub), RIOP SLTI/SLTIU.
+  // Returns -1 when no proven bound exists.
+  int64_t tripCountOf(LoopInfo &L, Induction &Ind) {
+    if (Ind.Pointer || !Ind.EntryConst)
+      return -1;
+    struct Cmp {
+      Register Lhs;     // compared register (iv or iv-next)
+      int64_t Bound = 0;
+      int Rel = 0;      // 0:< 1:<= 2:!= 3:== 4:> 5:>= (lhs rel bound)
+      bool Unsigned = false;
+    };
+    auto traceCmp = [&](Register Cond, Cmp &C) -> bool {
+      int Si, Ni;
+      if (!producerOfReg(Cond, Si, Ni))
+        return false;
+      Node &N = Segments[Si].Nodes[Ni];
+      if (N.Kind == VK_RIOP && N.Op() == DAGGER::XORI48 && N.Imm == 1) {
+        if (!producerOfReg(N.Srcs[0], Si, Ni))
+          return false;
+        Node &M = Segments[Si].Nodes[Ni];
+        if (M.Kind == VK_BINOP &&
+            (M.Op() == DAGGER::SLT48 || M.Op() == DAGGER::SLTU48)) {
+          int64_t B;
+          if (!constOfReg(M.Srcs[1], B))
+            return false;
+          C = {M.Srcs[0], B, 5, M.Op() == DAGGER::SLTU48};
+          return true;
+        }
+        return false;
+      }
+      if (N.Kind == VK_RIOP && N.Op() == DAGGER::SLTIU48 && N.Imm == 1) {
+        int S2, N2;
+        if (!producerOfReg(N.Srcs[0], S2, N2))
+          return false;
+        Node &M = Segments[S2].Nodes[N2];
+        if (M.Kind == VK_BINOP && M.Op() == DAGGER::SUB48) {
+          int64_t B;
+          if (constOfReg(M.Srcs[1], B)) {
+            C = {M.Srcs[0], B, 3, false};
+            return true;
+          }
+        }
+        return false;
+      }
+      if (N.Kind == VK_BINOP &&
+          (N.Op() == DAGGER::SLT48 || N.Op() == DAGGER::SLTU48)) {
+        int64_t B;
+        if (constOfReg(N.Srcs[1], B)) {
+          // ne shape: SLTU(0, sub(iv, bound)).
+          int64_t Z;
+          if (constOfReg(N.Srcs[0], Z) && Z == 0) {
+            int S2, N2;
+            if (producerOfReg(N.Srcs[1], S2, N2)) {
+              Node &M = Segments[S2].Nodes[N2];
+              int64_t B2;
+              if (M.Kind == VK_BINOP && M.Op() == DAGGER::SUB48 &&
+                  constOfReg(M.Srcs[1], B2)) {
+                C = {M.Srcs[0], B2, 2, false};
+                return true;
+              }
+            }
+          }
+          C = {N.Srcs[0], B, 0, N.Op() == DAGGER::SLTU48};
+          return true;
+        }
+        if (constOfReg(N.Srcs[0], B)) {
+          C = {N.Srcs[1], B, 4, N.Op() == DAGGER::SLTU48};
+          return true;
+        }
+        return false;
+      }
+      if (N.Kind == VK_RIOP &&
+          (N.Op() == DAGGER::SLTI48 || N.Op() == DAGGER::SLTIU48)) {
+        C = {N.Srcs[0], N.Imm, 0, N.Op() == DAGGER::SLTIU48};
+        return true;
+      }
+      return false;
+    };
+    int64_t Best = -1;
+    for (MachineBasicBlock *B : L.Blocks) {
+      for (Segment &S : Segments) {
+        if (S.MBB != B)
+          continue;
+        for (Node &N : S.Nodes) {
+          if (N.Kind != VK_BRCOND || N.Dropped)
+            continue;
+          MachineBasicBlock *TrueB = N.Extra->getMBB();
+          MachineBasicBlock *FalseB = N.Extra2->getMBB();
+          bool TrueIn = L.Blocks.count(TrueB) > 0;
+          bool FalseIn = L.Blocks.count(FalseB) > 0;
+          if (TrueIn == FalseIn)
+            continue; // not an exit branch
+          Cmp C;
+          if (!traceCmp(N.Srcs[0], C))
+            continue;
+          bool OnNext = C.Lhs == Ind.NextReg;
+          if (!OnNext && C.Lhs != Ind.PhiReg)
+            continue;
+          int Rel = C.Rel;
+          if (!TrueIn) {
+            // Continue predicate is the negation.
+            switch (Rel) {
+            case 0: Rel = 5; break;
+            case 5: Rel = 0; break;
+            case 1: Rel = 4; break;
+            case 4: Rel = 1; break;
+            case 2: Rel = 3; break;
+            case 3: Rel = 2; break;
+            }
+          }
+          // Continue while the compared value Rel Bound. When the
+          // comparison is on the next value (inext == N exit), the
+          // body has already executed for iv = N-Step, so the trip
+          // count formulas below apply to Bound directly (inext
+          // != 32 from 0 is 32 iterations, not 31), with a minimum
+          // of one iteration for inequality bounds.
+          int64_t I0 = Ind.EntryVal, Step = Ind.Step;
+          int64_t Bnd = C.Bound;
+          int64_t Trip = -1;
+          if (Step > 0) {
+            if (Rel == 0) // iv < Bnd
+              Trip = Bnd > I0 ? (Bnd - I0 + Step - 1) / Step : 0;
+            else if (Rel == 1) // iv <= Bnd
+              Trip = Bnd >= I0 ? (Bnd - I0) / Step + 1 : 0;
+            else if (Rel == 2 && Bnd >= I0 && (Bnd - I0) % Step == 0)
+              Trip = (Bnd - I0) / Step;
+          } else {
+            int64_t S = -Step;
+            if (Rel == 4) // iv > Bnd
+              Trip = I0 > Bnd ? (I0 - Bnd + S - 1) / S : 0;
+            else if (Rel == 5) // iv >= Bnd
+              Trip = I0 >= Bnd ? (I0 - Bnd) / S + 1 : 0;
+            else if (Rel == 2 && I0 >= Bnd && (I0 - Bnd) % S == 0)
+              Trip = (I0 - Bnd) / S;
+          }
+          if (OnNext && Trip == 0 && Rel != 2)
+            Trip = 1; // do-while shape: body runs before compare
+          if (Trip >= 0 && (Best < 0 || Trip < Best))
+            Best = Trip;
+        }
+      }
+    }
+    return Best;
+  }
+  // Affine trace of an address register against one induction
+  // variable: base + coeff*iv + const, where base is a register
+  // value not depending on this iv (it may depend on an outer iv,
+  // which is what makes inner-loop row streams work), a global
+  // object, or a frame object (declined later). Pointer induction:
+  // the phi itself is base + step*iteration.
+  AffineForm traceAffine(Register R, Induction &Ind, int Depth = 0) {
+    AffineForm F;
+    if (Depth > 8)
+      return F;
+    if (R == Ind.PhiReg) {
+      F.Ok = true;
+      if (Ind.Pointer) {
+        F.BaseReg = Ind.EntryReg;
+        F.Coeff = Ind.Step; // per-iteration byte delta, iv = count
+      } else {
+        F.Coeff = 1;
+      }
+      return F;
+    }
+    int Si, Ni;
+    if (!producerOfReg(R, Si, Ni)) {
+      // A value with no producer in the function (capture, phi of
+      // another loop, agreed entry): an opaque invariant base.
+      F.Ok = true;
+      F.BaseReg = R;
+      F.BaseOnly = true;
+      return F;
+    }
+    Node &N = Segments[Si].Nodes[Ni];
+    switch (N.Kind) {
+    case VK_LI:
+      F.Ok = true;
+      F.Const = N.Imm;
+      F.BaseOnly = true;
+      return F;
+    case VK_LIADDR:
+      if (N.Extra && N.Extra->isGlobal()) {
+        F.Ok = true;
+        F.BaseGV = N.Extra->getGlobal();
+        F.BaseOnly = true;
+        return F;
+      }
+      return F;
+    case VK_FRAMEADDR:
+      F.Ok = true;
+      F.FrameBase = true;
+      F.BaseOnly = true;
+      return F;
+    case VK_RIOP: {
+      if (N.Op() == DAGGER::ADDI48) {
+        F = traceAffine(N.Srcs[0], Ind, Depth + 1);
+        if (F.Ok)
+          F.Const += N.Imm;
+        return F;
+      }
+      if (N.Op() == DAGGER::SLLI48 && N.Imm >= 0 && N.Imm < 32) {
+        AffineForm A = traceAffine(N.Srcs[0], Ind, Depth + 1);
+        if (!A.Ok || A.BaseReg.isValid() || A.BaseGV || A.FrameBase)
+          return F;
+        A.Coeff <<= N.Imm;
+        A.Const <<= N.Imm;
+        return A;
+      }
+      if (N.Op() == DAGGER::SRAI48 && N.Imm == 32) {
+        // Sign-extension idiom SRAI(SLLI(x,32),32): identity for
+        // the bounded index values a proven trip count admits.
+        int S2, N2;
+        if (producerOfReg(N.Srcs[0], S2, N2)) {
+          Node &M = Segments[S2].Nodes[N2];
+          if (M.Kind == VK_RIOP && M.Op() == DAGGER::SLLI48 &&
+              M.Imm == 32)
+            return traceAffine(M.Srcs[0], Ind, Depth + 1);
+        }
+        return F;
+      }
+      return F;
+    }
+    case VK_BINOP: {
+      if (N.Op() == DAGGER::ADD48 || N.Op() == DAGGER::SUB48) {
+        AffineForm A = traceAffine(N.Srcs[0], Ind, Depth + 1);
+        AffineForm B = traceAffine(N.Srcs[1], Ind, Depth + 1);
+        if (!A.Ok || !B.Ok)
+          return F;
+        int64_t Sign = N.Op() == DAGGER::SUB48 ? -1 : 1;
+        if (Sign < 0 && (B.BaseReg.isValid() || B.BaseGV || B.FrameBase))
+          return F;
+        // At most one side carries a base.
+        bool ABase = A.BaseReg.isValid() || A.BaseGV || A.FrameBase;
+        bool BBase = B.BaseReg.isValid() || B.BaseGV || B.FrameBase;
+        if (ABase && BBase)
+          return F;
+        F.Ok = true;
+        F.BaseReg = ABase ? A.BaseReg : B.BaseReg;
+        F.BaseGV = ABase ? A.BaseGV : B.BaseGV;
+        F.FrameBase = A.FrameBase || B.FrameBase;
+        F.Coeff = A.Coeff + Sign * B.Coeff;
+        F.Const = A.Const + Sign * B.Const;
+        F.BaseOnly = F.Coeff == 0;
+        return F;
+      }
+      if (N.Op() == DAGGER::MUL) {
+        int64_t C;
+        Register Other;
+        if (constOfReg(N.Srcs[1], C))
+          Other = N.Srcs[0];
+        else if (constOfReg(N.Srcs[0], C))
+          Other = N.Srcs[1];
+        else
+          return F;
+        AffineForm A = traceAffine(Other, Ind, Depth + 1);
+        if (!A.Ok || A.BaseReg.isValid() || A.BaseGV || A.FrameBase)
+          return F;
+        A.Coeff *= C;
+        A.Const *= C;
+        return A;
+      }
+      if (N.Op() == DAGGER::SLL48) {
+        int64_t C;
+        if (!constOfReg(N.Srcs[1], C) || C < 0 || C >= 32)
+          return F;
+        AffineForm A = traceAffine(N.Srcs[0], Ind, Depth + 1);
+        if (!A.Ok || A.BaseReg.isValid() || A.BaseGV || A.FrameBase)
+          return F;
+        A.Coeff <<= C;
+        A.Const <<= C;
+        return A;
+      }
+      return F;
+    }
+    case VK_CAPTURE:
+    case VK_CAPTURE_STACK:
+    case VK_LOAD:
+      // Opaque invariant base value (argument, loaded pointer).
+      F.Ok = true;
+      F.BaseReg = R;
+      F.BaseOnly = true;
+      return F;
+    default:
+      return F;
+    }
+  }
+  // Is a base register value available to read in a segment?
+  // Produced there, an agreed entry value, or a homed live-in the
+  // scheduler can slot-load. Rematerialised values are cloned by
+  // prepareSegments only into consumer segments; a config consumer
+  // added afterwards cannot rely on a clone, so remat bases other
+  // than globals decline (the LIADDR clone is synthesised here).
+  bool baseAvailableIn(Register R, int SegIdx) {
+    Segment &S = Segments[SegIdx];
+    int Vi = valueIdx(S, R);
+    if (Vi >= 0) {
+      Value &V = S.Values[Vi];
+      if (V.Producer >= 0 && !S.Nodes[V.Producer].Dropped)
+        return true;
+      if (V.Producer == -3)
+        return true; // agreed entry hand
+      if (V.Producer == -1 && V.CrossIdx >= 0 &&
+          Cross[V.CrossIdx].Res == CrossVal::HomedRes)
+        return true; // slot-loadable live-in
+    }
+    auto It = CrossOfReg.find(R);
+    if (It != CrossOfReg.end()) {
+      CrossVal &CV = Cross[It->second];
+      if (CV.Res == CrossVal::HomedRes && CV.LiveSegs.count(SegIdx))
+        return true;
+      if (CV.Res == CrossVal::HandRes && S.LiveInCV.count(It->second))
+        return true;
+    }
+    return false;
+  }
+  int addSyntheticNode(Segment &S, int64_t Kind,
+                       ArrayRef<Register> Srcs, int Region) {
+    Node N;
+    N.Idx = int(S.Nodes.size());
+    N.Kind = Kind;
+    N.StreamRegion = Region;
+    for (Register R : Srcs) {
+      if (!llvm::is_contained(N.Srcs, R))
+        N.Srcs.push_back(R);
+    }
+    S.Nodes.push_back(N);
+    int Ni = int(S.Nodes.size()) - 1;
+    for (Register R : S.Nodes[Ni].Srcs) {
+      int Vi = valueIdx(S, R);
+      if (Vi < 0) {
+        Value V;
+        V.Rep = R;
+        V.Members.push_back(R);
+        auto It = CrossOfReg.find(R);
+        if (It != CrossOfReg.end())
+          V.CrossIdx = It->second;
+        Vi = int(S.Values.size());
+        S.Values.push_back(V);
+      }
+      if (!llvm::is_contained(S.Values[Vi].Consumers, Ni))
+        S.Values[Vi].Consumers.push_back(Ni);
+    }
+    return Ni;
+  }
+  // Materialise base+offset (or a global base) in the config
+  // segment as a fresh value; returns its register.
+  Register materialiseBase(Segment &S, Register BaseReg,
+                           const GlobalValue *GV, int64_t Off) {
+    Register Dst = MF.getRegInfo().createVirtualRegister(
+        &DAGGER::GPR64RegClass);
+    Node N;
+    N.Idx = int(S.Nodes.size());
+    if (GV) {
+      N.Kind = VK_LIADDR;
+      MachineOperand MO = MachineOperand::CreateGA(
+          const_cast<GlobalValue *>(GV), Off, 0);
+      N.Extra = MO;
+    } else {
+      N.Kind = VK_RIOP;
+      N.Aux = int64_t(DAGGER::ADDI48) | VFlagChainable;
+      N.Imm = Off;
+      N.Srcs.push_back(BaseReg);
+    }
+    N.Dst = Dst;
+    S.Nodes.push_back(N);
+    int Ni = int(S.Nodes.size()) - 1;
+    Value V;
+    V.Rep = Dst;
+    V.Members.push_back(Dst);
+    V.Producer = Ni;
+    S.Values.push_back(V);
+    if (!GV) {
+      int Vi = valueIdx(S, BaseReg);
+      if (Vi >= 0 &&
+          !llvm::is_contained(S.Values[Vi].Consumers, Ni))
+        S.Values[Vi].Consumers.push_back(Ni);
+    }
+    return Dst;
+  }
+
+  bool planStreams() {
+    St.StreamLoops += Loops.size();
+    if (Loops.empty()) {
+      planKind3();
+      StreamsPlanned = St.StreamKind3 > 0;
+      return true;
+    }
+    // Loop parentage by block containment.
+    int NL = Loops.size();
+    SmallVector<int, 8> Parent(NL, -1);
+    for (int I = 0; I < NL; ++I)
+      for (int J = 0; J < NL; ++J) {
+        if (I == J || Loops[J].Blocks.size() <= Loops[I].Blocks.size())
+          continue;
+        bool Contains = true;
+        for (MachineBasicBlock *B : Loops[I].Blocks)
+          if (!Loops[J].Blocks.count(B))
+            Contains = false;
+        if (Contains &&
+            (Parent[I] < 0 ||
+             Loops[J].Blocks.size() < Loops[Parent[I]].Blocks.size()))
+          Parent[I] = J;
+      }
+    // Overlapping non-nested loops: decline both (window discipline
+    // assumes a loop forest).
+    std::set<int> Overlap;
+    for (int I = 0; I < NL; ++I)
+      for (int J = I + 1; J < NL; ++J) {
+        bool Inter = false, IinJ = true, JinI = true;
+        for (MachineBasicBlock *B : Loops[I].Blocks) {
+          if (Loops[J].Blocks.count(B))
+            Inter = true;
+          else
+            IinJ = false;
+        }
+        for (MachineBasicBlock *B : Loops[J].Blocks)
+          if (!Loops[I].Blocks.count(B))
+            JinI = false;
+        if (Inter && !IinJ && !JinI) {
+          Overlap.insert(I);
+          Overlap.insert(J);
+        }
+      }
+    struct Candidate {
+      int LoopIdx;
+      StreamDescPlan Desc;
+      int FirstSeg, FirstNode;
+    };
+    SmallVector<Candidate, 16> Cands;
+    std::set<std::pair<int, int>> ClaimedLoads; // 2D claims first
+    // 2D tiled candidates first (outer region), then 1D.
+    for (int Pass = 0; Pass < 2; ++Pass) {
+      for (int Li = 0; Li < NL; ++Li) {
+        LoopInfo &L = Loops[Li];
+        auto Inds = inductionsOf(L);
+        for (Induction &Ind : Inds) {
+          int64_t Trip = Ind.Pointer ? -1 : tripCountOf(L, Ind);
+          for (MachineBasicBlock *B : L.Blocks) {
+            for (Segment &S : Segments) {
+              if (S.MBB != B)
+                continue;
+              for (Node &N : S.Nodes) {
+                if (N.Kind != VK_LOAD || N.Dropped)
+                  continue;
+                if (ClaimedLoads.count({S.SegIdx, N.Idx}))
+                  continue;
+                int Bytes = int(N.Aux & 0xFF);
+                AffineForm F = traceAffine(N.Srcs[0], Ind);
+                if (!F.Ok || F.Coeff == 0) {
+                  if (Pass == 1)
+                    St.StreamDeclineNonaffine++;
+                  continue;
+                }
+                if (Pass == 0) {
+                  // 2D: this loop is the inner loop, base depends
+                  // on the parent loop induction, inner stride is
+                  // the element size, both trips fit 64x64.
+                  int Pi = Parent[Li];
+                  if (Pi < 0 || Ind.Pointer)
+                    continue;
+                  int64_t InnerStride = F.Coeff * Ind.Step;
+                  if (InnerStride != Bytes)
+                    continue;
+                  if (!F.BaseReg.isValid())
+                    continue;
+                  auto PInds = inductionsOf(Loops[Pi]);
+                  bool Done = false;
+                  for (Induction &PInd : PInds) {
+                    if (Done)
+                      continue;
+                    AffineForm PF = traceAffine(F.BaseReg, PInd);
+                    if (!PF.Ok || PF.Coeff == 0)
+                      continue;
+                    // Pointer outer induction (loop strength
+                    // reduction shape): coeff is already the byte
+                    // row stride, rows bounded by the global
+                    // object the pointer walks.
+                    int64_t RowStride =
+                        PInd.Pointer ? PF.Coeff : PF.Coeff * PInd.Step;
+                    int64_t Rows = -1;
+                    if (PInd.Pointer) {
+                      int Si, Ni;
+                      const GlobalValue *GV = PF.BaseGV;
+                      int64_t Off = PF.Const;
+                      if (!GV && producerOfReg(PInd.EntryReg, Si, Ni)) {
+                        Node &EN = Segments[Si].Nodes[Ni];
+                        if (EN.Kind == VK_LIADDR && EN.Extra &&
+                            EN.Extra->isGlobal()) {
+                          GV = EN.Extra->getGlobal();
+                          Off += EN.Extra->getOffset();
+                        }
+                      }
+                      if (GV) {
+                        if (auto *GVar =
+                                dyn_cast<GlobalVariable>(GV)) {
+                          const DataLayout &DL =
+                              MF.getFunction().getParent()
+                                  ->getDataLayout();
+                          uint64_t Sz = DL.getTypeAllocSize(
+                              GVar->getValueType());
+                          if (RowStride > 0 && int64_t(Sz) > Off)
+                            Rows = (int64_t(Sz) - Off) / RowStride;
+                        }
+                      }
+                      PF.BaseGV = GV;
+                      PF.BaseReg = Register();
+                      PF.Const = Off;
+                    } else {
+                      Rows = tripCountOf(Loops[Pi], PInd);
+                    }
+                    if (Rows <= 0 || Rows > 64 || Trip <= 0 ||
+                        Trip > 64)
+                      continue;
+                    if (RowStride < -32768 || RowStride > 32767)
+                      continue;
+                    St.StreamCandidates++;
+                    Candidate C;
+                    C.LoopIdx = Pi;
+                    C.FirstSeg = S.SegIdx;
+                    C.FirstNode = N.Idx;
+                    StreamDescPlan &D = C.Desc;
+                    D.Form = 1;
+                    D.Stride = RowStride;
+                    D.CountField =
+                        int(((Rows - 1) << 6) | (Trip - 1));
+                    D.Bytes = Bytes;
+                    D.BaseReg = PF.BaseReg;
+                    D.BaseGV = PF.BaseGV;
+                    D.BaseOff = PF.Const + PF.Coeff * PInd.EntryVal +
+                                F.Const + F.Coeff * Ind.EntryVal;
+                    D.Trip = int(Rows * Trip);
+                    D.Footprint =
+                        (Rows - 1) * (RowStride >= 0 ? RowStride
+                                                     : -RowStride) +
+                        Trip * Bytes;
+                    if (N.Volatile) {
+                      St.StreamDeclineVolatile++;
+                      ClaimedLoads.insert({S.SegIdx, N.Idx});
+                      Done = true;
+                      continue;
+                    }
+                    if (PF.FrameBase) {
+                      St.StreamDeclineFrame++;
+                      ClaimedLoads.insert({S.SegIdx, N.Idx});
+                      Done = true;
+                      continue;
+                    }
+                    Cands.push_back(C);
+                    ClaimedLoads.insert({S.SegIdx, N.Idx});
+                    Done = true;
+                  }
+                  continue;
+                }
+                // 1D candidate.
+                St.StreamCandidates++;
+                if (N.Volatile) {
+                  St.StreamDeclineVolatile++;
+                  continue;
+                }
+                if (F.FrameBase) {
+                  St.StreamDeclineFrame++;
+                  continue;
+                }
+                int64_t Stride, Count, BaseOff;
+                Register BaseReg = F.BaseReg;
+                const GlobalValue *BaseGV = F.BaseGV;
+                if (Ind.Pointer) {
+                  Stride = F.Coeff; // byte step already
+                  BaseOff = F.Const;
+                  // Count from a known-size global object only:
+                  // the pointer walks the object, so the object
+                  // size bounds the legitimate range.
+                  Count = -1;
+                  int Si, Ni;
+                  if (producerOfReg(Ind.EntryReg, Si, Ni)) {
+                    Node &EN = Segments[Si].Nodes[Ni];
+                    if (EN.Kind == VK_LIADDR && EN.Extra &&
+                        EN.Extra->isGlobal()) {
+                      BaseGV = EN.Extra->getGlobal();
+                      BaseReg = Register();
+                      BaseOff += EN.Extra->getOffset();
+                    }
+                  }
+                  if (BaseGV) {
+                    if (auto *GV = dyn_cast<GlobalVariable>(BaseGV)) {
+                      const DataLayout &DL =
+                          MF.getFunction().getParent()->getDataLayout();
+                      uint64_t Sz = DL.getTypeAllocSize(
+                          GV->getValueType());
+                      int64_t Remain = int64_t(Sz) - BaseOff;
+                      if (Stride > 0 && Remain > 0)
+                        Count = Remain / Stride;
+                    }
+                  }
+                  if (Count <= 0) {
+                    St.StreamDeclineUnknownTrip++;
+                    continue;
+                  }
+                } else {
+                  Stride = F.Coeff * Ind.Step;
+                  BaseOff = F.Const + F.Coeff * Ind.EntryVal;
+                  Count = Trip;
+                  if (Count < 0) {
+                    // Unknown trip: a known-size global object
+                    // still bounds the legitimate range.
+                    if (BaseGV) {
+                      if (auto *GV =
+                              dyn_cast<GlobalVariable>(BaseGV)) {
+                        const DataLayout &DL = MF.getFunction()
+                                                   .getParent()
+                                                   ->getDataLayout();
+                        uint64_t Sz = DL.getTypeAllocSize(
+                            GV->getValueType());
+                        int64_t Remain = int64_t(Sz) - BaseOff;
+                        if (Stride > 0 && Remain > 0)
+                          Count = Remain / Stride;
+                      }
+                    }
+                    if (Count < 0) {
+                      St.StreamDeclineUnknownTrip++;
+                      continue;
+                    }
+                  }
+                }
+                if (Stride == 0 || Stride < -32768 || Stride > 32767) {
+                  St.StreamDeclineStride++;
+                  continue;
+                }
+                int64_t Footprint =
+                    (Count - 1) * (Stride >= 0 ? Stride : -Stride) +
+                    Bytes;
+                if (Count < int64_t(AllocStreamMinTrip)) {
+                  St.StreamDeclineShortTrip++;
+                  continue;
+                }
+                if (Footprint < int64_t(AllocStreamMinFootprint)) {
+                  St.StreamDeclineFootprint++;
+                  continue;
+                }
+                Candidate C;
+                C.LoopIdx = Li;
+                C.FirstSeg = S.SegIdx;
+                C.FirstNode = N.Idx;
+                StreamDescPlan &D = C.Desc;
+                D.Form = 0;
+                D.Stride = Stride;
+                D.CountField = int(std::min<int64_t>(Count, 4096) - 1);
+                D.Bytes = Bytes;
+                D.BaseReg = BaseReg;
+                D.BaseGV = BaseGV;
+                D.BaseOff = BaseOff;
+                D.Trip = int(Count);
+                D.Footprint = Footprint;
+                D.Triggers.push_back({S.SegIdx, N.Idx});
+                Cands.push_back(C);
+              }
+            }
+          }
+        }
+      }
+    }
+    // Store-only affine patterns have no trigger in v1 (intent is
+    // load-triggered only); count them for the census, and mark
+    // RFO intent where a store walks the same pattern as a stream.
+    for (int Li = 0; Li < NL; ++Li) {
+      LoopInfo &L = Loops[Li];
+      auto Inds = inductionsOf(L);
+      for (Induction &Ind : Inds) {
+        for (MachineBasicBlock *B : L.Blocks)
+          for (Segment &S : Segments) {
+            if (S.MBB != B)
+              continue;
+            for (Node &N : S.Nodes) {
+              if (N.Kind != VK_STORE || N.Dropped || N.Volatile)
+                continue;
+              AffineForm F = traceAffine(N.Srcs[0], Ind);
+              if (!F.Ok || F.Coeff == 0 || F.FrameBase)
+                continue;
+              int64_t Stride = Ind.Pointer ? F.Coeff
+                                           : F.Coeff * Ind.Step;
+              int64_t BaseOff =
+                  Ind.Pointer ? F.Const
+                              : F.Const + F.Coeff * Ind.EntryVal;
+              bool Matched = false;
+              for (Candidate &C : Cands) {
+                if (C.LoopIdx != Li || C.Desc.Form != 0)
+                  continue;
+                if (C.Desc.Stride == Stride &&
+                    C.Desc.BaseOff == BaseOff &&
+                    C.Desc.BaseReg == F.BaseReg &&
+                    C.Desc.BaseGV == F.BaseGV) {
+                  C.Desc.Intent = 1; // read-for-ownership
+                  Matched = true;
+                }
+              }
+              if (!Matched)
+                St.StreamDeclineStoreOnly++;
+            }
+          }
+      }
+    }
+    if (Cands.empty()) {
+      planKind3();
+      StreamsPlanned = St.StreamKind3 > 0;
+      return true;
+    }
+    // Group candidates into regions per loop; merge identical
+    // patterns (same base/stride/offset/form/bytes) into one
+    // descriptor with several triggers. Different element sizes
+    // on the same pattern stay separate descriptors: granularity
+    // latches per descriptor and triggers must agree.
+    std::map<int, SmallVector<Candidate, 8>> ByLoop;
+    for (Candidate &C : Cands)
+      ByLoop[C.LoopIdx].push_back(C);
+    struct RegionDraft {
+      StreamRegionPlan Plan;
+      MachineBasicBlock *Preheader = nullptr;
+      SmallVector<std::pair<MachineBasicBlock *, MachineBasicBlock *>,
+                  8>
+          PopEdges; // (pred, succ); pred may be a split block
+      bool Ok = false;
+    };
+    std::map<int, RegionDraft> Drafts;
+    for (auto &KV : ByLoop) {
+      int Li = KV.first;
+      LoopInfo &L = Loops[Li];
+      RegionDraft &RD = Drafts[Li];
+      RD.Plan.LoopIdx = Li;
+      RD.Plan.Header = L.Header;
+      if (Overlap.count(Li)) {
+        St.StreamDeclineShape += KV.second.size();
+        continue;
+      }
+      // Preheader: unique outside predecessor of the header,
+      // dominating it.
+      MachineBasicBlock *Pre = nullptr;
+      bool ShapeOk = true;
+      for (MachineBasicBlock *Pred : L.Header->predecessors()) {
+        if (L.Blocks.count(Pred))
+          continue;
+        if (Pre && Pre != Pred)
+          ShapeOk = false;
+        Pre = Pred;
+      }
+      if (!Pre || !Dom[Pre].count(Pre) || !Dom[L.Header].count(Pre))
+        ShapeOk = false;
+      // No return/indirect branch inside the region scope: pfsp
+      // balance across a return would need POP on that edge, and
+      // an indirect branch defeats edge accounting.
+      for (MachineBasicBlock *B : L.Blocks)
+        for (Segment &S : Segments) {
+          if (S.MBB != B)
+            continue;
+          for (Node &N : S.Nodes)
+            if (!N.Dropped && N.Kind == VK_BRIND)
+              ShapeOk = false;
+          for (MachineInstr *MI : S.GapAfter)
+            if (MI->getOpcode() == DAGGER::RET)
+              ShapeOk = false;
+        }
+      if (FallbackBlocks.count(Pre))
+        ShapeOk = false;
+      for (MachineBasicBlock *B : L.Blocks)
+        if (FallbackBlocks.count(B))
+          ShapeOk = false;
+      if (!ShapeOk) {
+        St.StreamDeclineShape += KV.second.size();
+        continue;
+      }
+      RD.Preheader = Pre;
+      RD.Plan.Preheader = Pre;
+      RD.Plan.ConfigSeg = lastSegOf(Pre);
+      // Merge candidates.
+      SmallVector<StreamDescPlan, 8> Descs;
+      for (Candidate &C : KV.second) {
+        bool Merged = false;
+        for (StreamDescPlan &D : Descs) {
+          if (D.Form == C.Desc.Form && D.Stride == C.Desc.Stride &&
+              D.CountField == C.Desc.CountField &&
+              D.Bytes == C.Desc.Bytes && D.BaseReg == C.Desc.BaseReg &&
+              D.BaseGV == C.Desc.BaseGV && D.BaseOff == C.Desc.BaseOff) {
+            for (auto &T : C.Desc.Triggers)
+              D.Triggers.push_back(T);
+            D.Intent |= C.Desc.Intent;
+            Merged = true;
+            break;
+          }
+        }
+        if (!Merged)
+          Descs.push_back(C.Desc);
+      }
+      // 2D candidates arrive with triggers unset (claimed load).
+      for (Candidate &C : KV.second)
+        if (C.Desc.Form == 1)
+          for (StreamDescPlan &D : Descs)
+            if (D.Form == 1 && D.Stride == C.Desc.Stride &&
+                D.CountField == C.Desc.CountField &&
+                D.BaseOff == C.Desc.BaseOff &&
+                D.BaseReg == C.Desc.BaseReg)
+              D.Triggers.push_back({C.FirstSeg, C.FirstNode});
+      // Slot order by first trigger program order (descriptor
+      // ordinal), so ids are stable and deterministic.
+      auto firstOrd = [&](StreamDescPlan &D) {
+        int64_t Best = INT64_MAX;
+        for (auto &T : D.Triggers) {
+          Node &N = Segments[T.first].Nodes[T.second];
+          Best = std::min(Best, int64_t(N.DescOrdinal));
+        }
+        return Best;
+      };
+      llvm::sort(Descs, [&](StreamDescPlan &A, StreamDescPlan &B) {
+        return firstOrd(A) < firstOrd(B);
+      });
+      if (Descs.size() > 7) {
+        St.StreamDeclineWindow += Descs.size() - 7;
+        Descs.resize(7);
+      }
+      // Base availability in the config segment.
+      SmallVector<StreamDescPlan, 8> Kept;
+      for (StreamDescPlan &D : Descs) {
+        if (!D.BaseGV && D.BaseReg.isValid() &&
+            !baseAvailableIn(D.BaseReg, RD.Plan.ConfigSeg)) {
+          St.StreamDeclineBase++;
+          continue;
+        }
+        if (!D.BaseGV && !D.BaseReg.isValid()) {
+          St.StreamDeclineBase++;
+          continue;
+        }
+        Kept.push_back(D);
+      }
+      if (Kept.empty())
+        continue;
+      RD.Plan.Descs = Kept;
+      // POP edges: every edge from the scope (preheader + loop
+      // blocks, split blocks inherit their predecessor's scope)
+      // to outside the loop, except preheader->header. A
+      // conditional predecessor needs an edge split so POP runs
+      // only on the leaving edge.
+      auto inScope = [&](MachineBasicBlock *B) {
+        if (B == Pre || L.Blocks.count(B) > 0)
+          return true;
+        // Split blocks inherit their predecessor's scope.
+        auto It = StreamPopPred.find(B);
+        return It != StreamPopPred.end() &&
+               (It->second == Pre || L.Blocks.count(It->second) > 0);
+      };
+      for (MachineBasicBlock *B : Blocks) {
+        if (!inScope(B))
+          continue;
+        bool IsSplit = StreamPopBlocks.count(B) > 0;
+        for (MachineBasicBlock *Succ : B->successors()) {
+          if (L.Blocks.count(Succ))
+            continue;
+          if (B == Pre && Succ == L.Header)
+            continue;
+          // Already-split edge: POP lives in the split block.
+          auto SP = StreamPopPred.find(Succ);
+          if (SP != StreamPopPred.end() && SP->second == B)
+            continue;
+          if (IsSplit) {
+            // Split block leaving the loop: this is the POP edge
+            // for its region only if its predecessor was in this
+            // scope; checked by depth dataflow below.
+            RD.PopEdges.push_back({B, Succ});
+            continue;
+          }
+          unsigned SuccCount = 0;
+          for (MachineBasicBlock *S2 : B->successors())
+            (void)S2, SuccCount++;
+          if (SuccCount > 1)
+            NeedEdgeSplits.push_back({B, Succ});
+          else
+            RD.PopEdges.push_back({B, Succ});
+        }
+      }
+      RD.Ok = true;
+    }
+    if (!NeedEdgeSplits.empty())
+      return false; // driver splits and restarts the attempt
+    // Window visibility: trigger id = slot + widths of strictly
+    // inner regions containing the trigger block must be <= 7.
+    // Region width is decided by grouping below (LDESC sparse
+    // slots included), so compute widths first.
+    for (auto &KV : Drafts) {
+      RegionDraft &RD = KV.second;
+      if (!RD.Ok)
+        continue;
+      // Grouping (D9): LDESC-first for regions. The largest
+      // same-base group of >= 2 configures by LDESC; remaining
+      // descriptors take sparse LDESC slots filled by PFCONF.
+      // A single stream, or a region with no same-base pair, is
+      // PUSH n + PFCONF per stream (PFCONF for singles).
+      std::map<std::pair<Register, const GlobalValue *>, int> Groups;
+      for (StreamDescPlan &D : RD.Plan.Descs)
+        Groups[{D.BaseReg, D.BaseGV}]++;
+      int BestGroup = 0;
+      std::pair<Register, const GlobalValue *> BestKey;
+      for (auto &G : Groups)
+        if (G.second > BestGroup) {
+          BestGroup = G.second;
+          BestKey = G.first;
+        }
+      RD.Plan.N = int(RD.Plan.Descs.size());
+      if (BestGroup >= 2) {
+        RD.Plan.UseLdesc = true;
+        RD.Plan.GroupBaseReg = BestKey.first;
+        RD.Plan.GroupGV = BestKey.second;
+        // Group base offset: minimum descriptor offset in group,
+        // so template offsets stay small and non-negative where
+        // the pattern allows.
+        int64_t MinOff = INT64_MAX;
+        for (StreamDescPlan &D : RD.Plan.Descs)
+          if (D.BaseReg == BestKey.first && D.BaseGV == BestKey.second)
+            MinOff = std::min(MinOff, D.BaseOff);
+        RD.Plan.GroupOff = MinOff;
+        for (StreamDescPlan &D : RD.Plan.Descs)
+          D.ViaLdesc = D.BaseReg == BestKey.first &&
+                       D.BaseGV == BestKey.second;
+      }
+      for (int I = 0, E = RD.Plan.Descs.size(); I < E; ++I)
+        RD.Plan.Descs[I].Slot = I + 1;
+    }
+    // Drop regions whose triggers would be invisible, innermost
+    // first is wrong (outer width is what spills); drop the region
+    // whose own trigger exceeds the window, then recheck.
+    bool Changed = true;
+    while (Changed) {
+      Changed = false;
+      for (auto &KV : Drafts) {
+        RegionDraft &RD = KV.second;
+        if (!RD.Ok)
+          continue;
+        for (StreamDescPlan &D : RD.Plan.Descs) {
+          for (auto &T : D.Triggers) {
+            MachineBasicBlock *TB = Segments[T.first].MBB;
+            int Offset = 0;
+            for (auto &KV2 : Drafts) {
+              if (KV2.first == KV.first || !KV2.second.Ok)
+                continue;
+              LoopInfo &IL = Loops[KV2.first];
+              if (IL.Blocks.count(TB) &&
+                  Loops[KV.first].Blocks.count(IL.Header))
+                Offset += KV2.second.Plan.N;
+            }
+            if (D.Slot + Offset > 7) {
+              St.StreamDeclineWindow++;
+              RD.Ok = false;
+              Changed = true;
+            }
+          }
+        }
+      }
+    }
+    // Depth dataflow balance per region: config block +1, POP
+    // blocks -1, header/body depth 1, returns depth 0, joins agree.
+    for (auto &KV : Drafts) {
+      RegionDraft &RD = KV.second;
+      if (!RD.Ok)
+        continue;
+      LoopInfo &L = Loops[KV.first];
+      std::map<MachineBasicBlock *, int> Delta;
+      Delta[RD.Preheader] += 1;
+      std::set<MachineBasicBlock *> PopBlocks;
+      for (auto &E : RD.PopEdges) {
+        // POP executes in the predecessor's last segment (split
+        // block or unconditional predecessor).
+        PopBlocks.insert(E.first);
+      }
+      for (MachineBasicBlock *B : PopBlocks)
+        Delta[B] -= 1;
+      std::map<MachineBasicBlock *, int> DepthIn;
+      DepthIn[&MF.front()] = 0;
+      bool Bad = false;
+      for (int Iter = 0; Iter < 64 && !Bad; ++Iter) {
+        bool Any = false;
+        for (MachineBasicBlock *B : Blocks) {
+          auto It = DepthIn.find(B);
+          if (It == DepthIn.end())
+            continue;
+          int Out = It->second + Delta[B];
+          if (Out < 0 || Out > 1)
+            Bad = true;
+          for (MachineBasicBlock *Succ : B->successors()) {
+            auto SIt = DepthIn.find(Succ);
+            if (SIt == DepthIn.end()) {
+              DepthIn[Succ] = Out;
+              Any = true;
+            } else if (SIt->second != Out) {
+              // Split blocks of other regions sit on edges; a
+              // depth disagreement here is a real imbalance.
+              Bad = true;
+            }
+          }
+        }
+        if (!Any)
+          break;
+      }
+      if (!Bad) {
+        if (DepthIn[RD.Preheader] != 0 || DepthIn[L.Header] != 1)
+          Bad = true;
+        for (MachineBasicBlock *B : L.Blocks)
+          if (DepthIn[B] != 1)
+            Bad = true;
+        for (MachineBasicBlock *B : Blocks)
+          for (MachineInstr &MI : *B)
+            if (MI.getOpcode() == DAGGER::RET && DepthIn[B] != 0)
+              Bad = true;
+      }
+      if (Bad) {
+        St.StreamDeclineShape += RD.Plan.Descs.size();
+        RD.Ok = false;
+      }
+    }
+    // Materialise accepted regions: synthetic config/POP nodes,
+    // trigger ids, statistics.
+    int RegionIdx = 0;
+    for (auto &KV : Drafts) {
+      RegionDraft &RD = KV.second;
+      if (!RD.Ok)
+        continue;
+      StreamRegionPlan &P = RD.Plan;
+      Segment &CS = Segments[P.ConfigSeg];
+      SmallVector<Register, 8> ConfigSrcs;
+      auto configSrcFor = [&](Register BaseReg,
+                              const GlobalValue *GV,
+                              int64_t Off) -> Register {
+        if (GV && Off == 0) {
+          Register R = materialiseBase(CS, Register(), GV, 0);
+          ConfigSrcs.push_back(R);
+          return R;
+        }
+        if (GV) {
+          Register R = materialiseBase(CS, Register(), GV, Off);
+          ConfigSrcs.push_back(R);
+          return R;
+        }
+        if (Off == 0) {
+          ConfigSrcs.push_back(BaseReg);
+          return BaseReg;
+        }
+        Register R = materialiseBase(CS, BaseReg, nullptr, Off);
+        ConfigSrcs.push_back(R);
+        return R;
+      };
+      if (P.UseLdesc) {
+        int64_t OrigGroupOff = P.GroupOff;
+        Register GR = configSrcFor(P.GroupBaseReg, P.GroupGV,
+                                   P.GroupOff);
+        P.GroupBaseReg = GR;
+        P.GroupGV = nullptr;
+        P.GroupOff = 0;
+        // Descriptor offsets become template offsets from the
+        // materialised group base; record the materialised base
+        // register on group descriptors for the checker.
+        for (StreamDescPlan &D : P.Descs)
+          if (D.ViaLdesc) {
+            D.BaseOff -= OrigGroupOff;
+            D.BaseReg = GR;
+            D.BaseGV = nullptr;
+          }
+      }
+      for (StreamDescPlan &D : P.Descs) {
+        if (D.ViaLdesc)
+          continue;
+        Register R = configSrcFor(D.BaseReg, D.BaseGV, D.BaseOff);
+        D.BaseReg = R;
+        D.BaseGV = nullptr;
+        D.BaseOff = 0;
+      }
+      int CfgNode = addSyntheticNode(CS, VK_STREAMCFG, ConfigSrcs,
+                                     RegionIdx);
+      CS.Nodes[CfgNode].Level = 100000; // after segment descriptors
+      recomputeDag(CS);
+      CS.Nodes[CfgNode].Level = 100000;
+      std::set<int> PopSegSet;
+      for (auto &E : RD.PopEdges) {
+        int SegIdx = lastSegOf(E.first);
+        if (SegIdx < 0 || PopSegSet.count(SegIdx))
+          continue;
+        PopSegSet.insert(SegIdx);
+        Segment &PS = Segments[SegIdx];
+        int PopNode = addSyntheticNode(PS, VK_STREAMPOP, {}, RegionIdx);
+        // POP after the segment's trigger descriptors (their ids
+        // are pre-POP window ids), inner regions first.
+        int PopLevel = 90000 - Loops[KV.first].Depth * 1000;
+        PS.Nodes[PopNode].Level = PopLevel;
+        recomputeDag(PS);
+        PS.Nodes[PopNode].Level = PopLevel;
+        P.PopSegs.push_back(SegIdx);
+      }
+      // Trigger ids with inner-region renumbering.
+      for (int Di = 0, E = P.Descs.size(); Di < E; ++Di) {
+        StreamDescPlan &D = P.Descs[Di];
+        for (auto &T : D.Triggers) {
+          MachineBasicBlock *TB = Segments[T.first].MBB;
+          int Offset = 0;
+          for (auto &KV2 : Drafts) {
+            if (KV2.first == KV.first || !KV2.second.Ok)
+              continue;
+            LoopInfo &IL = Loops[KV2.first];
+            if (IL.Blocks.count(TB) &&
+                Loops[KV.first].Blocks.count(IL.Header))
+              Offset += KV2.second.Plan.N;
+          }
+          Node &TN = Segments[T.first].Nodes[T.second];
+          TN.StreamId = D.Slot + Offset;
+          TN.StreamRegion = RegionIdx;
+          TN.StreamDesc = Di;
+          St.StreamTriggers++;
+        }
+      }
+      long Bytes = 0, Insns = 0;
+      if (P.UseLdesc) {
+        Bytes += 8 + 8L * P.N;
+        Insns += 1;
+        St.StreamLdesc++;
+        for (StreamDescPlan &D : P.Descs) {
+          if (!D.ViaLdesc) {
+            Bytes += 8;
+            Insns += 1;
+            St.StreamPfconf++;
+            St.StreamSparse++;
+          }
+        }
+      } else {
+        Bytes += 2;
+        Insns += 1;
+        St.StreamPush++;
+        for (StreamDescPlan &D : P.Descs) {
+          (void)D;
+          Bytes += 8;
+          Insns += 1;
+          St.StreamPfconf++;
+        }
+      }
+      Bytes += 2L * long(P.PopSegs.size());
+      Insns += long(P.PopSegs.size());
+      St.StreamPop += P.PopSegs.size();
+      P.ConfigBytes = Bytes;
+      P.ConfigInsns = Insns;
+      St.StreamConfigBytes += Bytes;
+      St.StreamConfigInsns += Insns;
+      St.StreamRegions++;
+      St.Streams += P.Descs.size();
+      StreamRegions.push_back(P);
+      RegionIdx++;
+    }
+    StreamsPlanned = RegionIdx > 0 || St.StreamKind3 > 0;
+    planKind3();
+    return true;
+  }
+
+  // Kind=3 one-off prefetch: address known in an earlier segment
+  // of the same block than its unconditional demand load (the
+  // call-gap shape: capture address, call, load). The prefetch
+  // descriptor allocates in the address segment, so the fill can
+  // start across the gap; it allocates no result slot and drops
+  // on fault. Conditional or cross-block demand declines: the
+  // range must be one the program will legitimately touch.
+  void planKind3() {
+    for (Segment &S : Segments) {
+      if (!S.FirstInBlock || FallbackBlocks.count(S.MBB))
+        continue;
+      // Demand loads in later segments of this block.
+      for (Segment &LS : Segments) {
+        if (LS.MBB != S.MBB || LS.SegIdx <= S.SegIdx)
+          continue;
+        for (Node &N : LS.Nodes) {
+          if (N.Kind != VK_LOAD || N.Dropped || N.Volatile ||
+              N.StreamId != 0)
+            continue;
+          Register Addr = N.Srcs[0];
+          if (!baseAvailableIn(Addr, S.SegIdx))
+            continue;
+          // Address must not be frame-resident.
+          int Si, Ni;
+          if (producerOfReg(Addr, Si, Ni) &&
+              Segments[Si].Nodes[Ni].Kind == VK_FRAMEADDR)
+            continue;
+          if (inLoop(S.MBB))
+            continue; // loop loads are stream territory
+          int Pn = addSyntheticNode(S, VK_PREFETCH, {Addr}, -1);
+          S.Nodes[Pn].Aux = N.Aux & 0xFF; // element size
+          S.Nodes[Pn].Level = -50000;
+          recomputeDag(S);
+          S.Nodes[Pn].Level = -50000;
+          St.StreamKind3++;
+          St.StreamConfigBytes += 6; // LDOP16 + phase
+          St.StreamConfigInsns += 2;
+        }
+      }
+    }
+  }
+
   // Stage 4c contract analysis helpers (defined below Scheduler).
   Prov provOfValue(Segment &S, int Vi, std::set<Register> &Visited);
   Prov provOfReg(Register R, std::set<Register> &Visited);
@@ -2531,7 +4012,8 @@ struct Scheduler {
     Value &V = S.Values[Vi];
     for (int C : V.Consumers) {
       Node &CN = S.Nodes[C];
-      if (CN.Dropped || CN.isMem() || DoneNodes.count(C))
+      if (CN.Dropped || CN.isMem() || isStreamNode(CN) ||
+          DoneNodes.count(C))
         continue;
       Lanes.insert(A.nodeLane(S, CN));
     }
@@ -2767,7 +4249,7 @@ struct Scheduler {
     // remaining consumers sit on this lane and none elsewhere
     // (priced in section 6.1: import 1.0 vs remote 0.5 per read,
     // and import frees the hand-0 window).
-    {
+    if (!isStreamNode(N)) {
       int ConsLane = A.nodeLane(S, N);
       for (Register R : N.Srcs) {
         int Vi = valIdx(R);
@@ -2796,8 +4278,12 @@ struct Scheduler {
       }
     }
     // Atomic stack capture/publish descriptor actions must not
-    // interleave a pending user descriptor/phase pair.
-    if (N.Kind == VK_CAPTURE_STACK || N.Kind == VK_PUBLISH_STACK) {
+    // interleave a pending user descriptor/phase pair. A kind=3
+    // prefetch descriptor+phase is likewise atomic against a
+    // pending load descriptor awaiting its address phase (the
+    // phase would bind to the older descriptor).
+    if (N.Kind == VK_CAPTURE_STACK || N.Kind == VK_PUBLISH_STACK ||
+        N.Kind == VK_PREFETCH) {
       for (Node &M : S.Nodes) {
         if (M.Dropped || !DoneDesc.count(M.Idx))
           continue;
@@ -2813,11 +4299,15 @@ struct Scheduler {
     if ((N.Kind == VK_CAPTURE_STACK || N.Kind == VK_PUBLISH_STACK) &&
         !consumeDesc(descKeyStack(N.Idx)))
       return false;
+    if (N.Kind == VK_PREFETCH && !consumeDesc(descKeyPrefetch(N.Idx)))
+      return false;
     Action Act;
     Act.Ty = Action::NodeAct;
     Act.Node = N.Idx;
     if (N.Kind == VK_CAPTURE_STACK || N.Kind == VK_PUBLISH_STACK)
       Act.DescKey = descKeyStack(N.Idx);
+    if (N.Kind == VK_PREFETCH)
+      Act.DescKey = descKeyPrefetch(N.Idx);
     Seq.push_back(Act);
     DoneNodes.insert(N.Idx);
     if (N.Chain >= 0)
@@ -3198,6 +4688,27 @@ struct Scheduler {
                N.Kind == VK_PUBLISH_STACK) &&
               !nextDescIs(descKeyStack(N.Idx)))
             Ready = false;
+          if (N.Kind == VK_PREFETCH &&
+              !nextDescIs(descKeyPrefetch(N.Idx)))
+            Ready = false;
+          // Stream config/POP sequence after the segment's
+          // trigger descriptors (trigger ids are window-relative
+          // to the pre-config / pre-POP window) and after mailbox
+          // captures/publishes (ruling 89 ordering discipline:
+          // config writes no hand, but it must not interleave the
+          // capture/publish burst).
+          if (N.Kind == VK_STREAMCFG || N.Kind == VK_STREAMPOP) {
+            for (Node &M : S.Nodes) {
+              if (M.Dropped)
+                continue;
+              if (M.isMem() && !DoneDesc.count(M.Idx))
+                Ready = false;
+              if ((M.Kind == VK_CAPTURE || M.Kind == VK_PUBLISH ||
+                   M.Kind == VK_PUBLISH_STACK) &&
+                  !DoneNodes.count(M.Idx))
+                Ready = false;
+            }
+          }
           if (!Ready)
             continue;
           Cand C;
@@ -3970,6 +5481,8 @@ void Allocator::analyzeContract(
         if (CN.isMem() && !CN.Srcs.empty() &&
             valueIdx(S, CN.Srcs[0]) == Vi)
           continue; // address use
+        if (isStreamNode(CN))
+          continue; // stream base / prefetch address use
         if (CN.Kind == VK_RIOP && CN.Op() == DAGGER::ADDI48)
           continue;
         if (CN.Kind == VK_BINOP &&
@@ -4102,7 +5615,12 @@ void Allocator::analyzeContract(
         Node &N = S.Nodes[Act.Node];
         if (N.Kind == VK_CAPTURE_STACK) { Event.Kind = 0; Lda++; }
         else if (N.Kind == VK_PUBLISH_STACK) { Event.Kind = 1; Sta++; }
-        else IsDesc = false;
+        else if (N.Kind == VK_PREFETCH) {
+          // Kind=3: consumes an LDA phase ordinal (breaks reuse
+          // chaining) but allocates no result slot, so it does
+          // not count toward LDA equalisation (section 7.5).
+          Event.Kind = 0;
+        } else IsDesc = false;
         break;
       }
       case Action::PadAct:
@@ -4837,6 +6355,11 @@ struct Intent {
   int DescMode = -1, DescDep = 0, DescClass = -1, DescLink = 0;
   bool DescReuse = false;
   int DescOffset = 0, DescNode = -1, DescProducer = -1;
+  // Stage 4e stream intent: trigger stream id / descriptor kind,
+  // config/pop region identity, LDESC template words.
+  int DescStream = 0, DescKind = -1;
+  int StreamRegion = -1, StreamKind = -1, StreamSlot = 0;
+  SmallVector<uint64_t, 8> StreamTemplates;
 };
 
 struct Emitter {
@@ -5385,6 +6908,127 @@ struct Emitter {
       Cursor = 0;
       break;
     }
+    case VK_STREAMCFG: {
+      // Region configuration (D9): LDESC-first where a same-base
+      // group exists (sparse slots for PFCONF-filled descriptors),
+      // else PUSH n + PFCONF per stream; a single stream is
+      // PUSH 1 + PFCONF. Placement follows each base value's lane:
+      // the descriptor window is global (section 7.10), PFCONF /
+      // LDESC write no hand and leave the chain value unchanged,
+      // so capture ordering (ruling 89) is preserved by the
+      // scheduler gate, not by lane pinning.
+      StreamRegionPlan &P = A.StreamRegions[N.StreamRegion];
+      auto colourFor = [&](Register R) {
+        int Vi = valIdx(R);
+        Loc &L = Locs[Vi];
+        if (L.HandWrite < 0 && L.WindowDesc < 0 && L.FibColour >= 0)
+          return L.FibColour;
+        if (L.HandWrite >= 0)
+          return L.HandLane * 32 + (Cursor & 31);
+        return Cursor;
+      };
+      auto emitPfconf = [&](StreamDescPlan &D) {
+        int C = colourFor(D.BaseReg);
+        Intent PI;
+        PI.Placement = C;
+        PI.StreamRegion = N.StreamRegion;
+        PI.StreamKind = 2;
+        PI.StreamSlot = D.Slot;
+        int64_t Src = srcOperand(valIdx(D.BaseReg), false, PI, 2,
+                                 C >> 5);
+        build(DAGGER::PFCONF, N.DL, PI)
+            .addImm(C).addImm(D.Slot).addImm(Src).addImm(D.Form)
+            .addImm(D.Stride).addImm(D.CountField).addImm(D.Intent);
+        Cursor = C;
+      };
+      if (P.UseLdesc) {
+        int C = colourFor(P.GroupBaseReg);
+        Intent LI;
+        LI.Placement = C;
+        LI.StreamRegion = N.StreamRegion;
+        LI.StreamKind = 1;
+        for (int Slot = 1; Slot <= P.N; ++Slot) {
+          uint64_t T = 0; // sparse slot: valid=0
+          for (StreamDescPlan &D : P.Descs)
+            if (D.Slot == Slot && D.ViaLdesc)
+              T = (uint64_t(uint32_t(int32_t(D.BaseOff))) << 32) |
+                  (uint64_t(D.CountField & 0xFFF) << 20) |
+                  (uint64_t(D.Stride & 0xFFFF) << 4) |
+                  (uint64_t(D.Form & 3) << 2) |
+                  (uint64_t(D.Intent & 1) << 1) | 1;
+          LI.StreamTemplates.push_back(T);
+        }
+        int64_t Src = srcOperand(valIdx(P.GroupBaseReg), false, LI,
+                                 1, C >> 5);
+        MachineInstrBuilder MIB =
+            build(DAGGER::LDESC, N.DL, LI);
+        MIB.addImm(C).addImm(Src).addImm(P.N - 1);
+        for (uint64_t T : LI.StreamTemplates)
+          MIB.addImm(int64_t(T));
+        St.Width64 += P.N; // inline template words
+        Cursor = C;
+        for (StreamDescPlan &D : P.Descs)
+          if (!D.ViaLdesc)
+            emitPfconf(D);
+      } else {
+        Intent PI;
+        PI.Placement = -1;
+        PI.StreamRegion = N.StreamRegion;
+        PI.StreamKind = 0;
+        build(DAGGER::PUSH16, N.DL, PI).addImm(5 + P.N);
+        for (StreamDescPlan &D : P.Descs)
+          emitPfconf(D);
+      }
+      break;
+    }
+    case VK_STREAMPOP: {
+      StreamRegionPlan &P = A.StreamRegions[N.StreamRegion];
+      Intent PI;
+      PI.Placement = -1;
+      PI.StreamRegion = N.StreamRegion;
+      PI.StreamKind = 3;
+      build(DAGGER::POP16, N.DL, PI).addImm(13 + P.N);
+      break;
+    }
+    case VK_PREFETCH: {
+      // Kind=3 one-off: descriptor (mode none, stream 0) plus its
+      // address phase, atomic in the schedule. No result slot.
+      int SrcVi = valIdx(N.Srcs[0]);
+      Loc &L = Locs[SrcVi];
+      bool Fib = L.HandWrite < 0 && L.WindowDesc < 0 &&
+                 L.FibColour >= 0;
+      int C = Fib ? L.FibColour
+                  : (L.HandWrite >= 0
+                         ? L.HandLane * 32 + (Cursor & 31)
+                         : Cursor);
+      Intent DI;
+      DI.DescId = 100000 + N.Idx;
+      DI.DescIsLoad = true;
+      DI.DescNode = N.Idx;
+      DI.DescMode = 0;
+      DI.DescKind = 3;
+      DI.DescStream = 0;
+      build(DAGGER::LDOP16, N.DL, DI)
+          .addImm(sizeCode(unsigned(N.Aux & 0xFF))).addImm(0)
+          .addImm(0).addImm(3);
+      Intent PI;
+      PI.Placement = C;
+      PI.PhaseHand = 13;
+      PI.PhaseDescId = 100000 + N.Idx;
+      int64_t Src = srcOperand(SrcVi, Fib, PI, 2, C >> 5);
+      if (deltaTo(C) <= 3) {
+        noteDelta(deltaTo(C));
+        build(DAGGER::ADDI32, N.DL, PI)
+            .addImm(deltaTo(C)).addImm(dstHand(13)).addImm(Src)
+            .addImm(0);
+      } else {
+        build(DAGGER::ADDI48, N.DL, PI)
+            .addImm(C).addImm(dstHand(13)).addImm(Src).addImm(0);
+        St.AbsForms++;
+      }
+      Cursor = C;
+      break;
+    }
     default:
       Failed = true;
       break;
@@ -5405,6 +7049,8 @@ struct Emitter {
       In.DstValue = valIdx(N.Dst);
       In.DescMode = N.Mode;
       In.DescDep = N.Dep;
+      In.DescStream = N.StreamId;
+      In.DescKind = Kind;
       In.DescProducer = N.ProducerNode;
       if (N.Mode == 0) St.ModeNone++;
       else if (N.Mode == 2) St.ModeGuaranteed++;
@@ -5420,10 +7066,12 @@ struct Emitter {
         St.ReuseLoads++;
       if (!N.Reuse && N.Dep == 0)
         build(DAGGER::LDOP16, N.DL, In)
-            .addImm(sizeCode(Bytes)).addImm(N.Mode).addImm(0).addImm(Kind);
+            .addImm(sizeCode(Bytes)).addImm(N.Mode)
+            .addImm(N.StreamId).addImm(Kind);
       else
         build(DAGGER::LDOPX, N.DL, In)
-            .addImm(sizeCode(Bytes)).addImm(N.Mode).addImm(0).addImm(Kind)
+            .addImm(sizeCode(Bytes)).addImm(N.Mode)
+            .addImm(N.StreamId).addImm(Kind)
             .addImm(N.Dep).addImm(N.Reuse ? 1 : 0).addImm(N.ReuseOffset);
       DescCounter++;
       Loc &L = Locs[In.DstValue];
@@ -5866,7 +7514,8 @@ bool checkSegment(Emitter &E,
     } else if (Op == DAGGER::LDOP16 || Op == DAGGER::STOP16 ||
                Op == DAGGER::LDOPX || Op == DAGGER::STOPX ||
                Op == DAGGER::PAD || Op == DAGGER::BRNZ ||
-               Op == DAGGER::JMP48) {
+               Op == DAGGER::JMP48 || Op == DAGGER::PUSH16 ||
+               Op == DAGGER::POP16) {
       Placement = -1;
     } else if (Op == DAGGER::LOAD_SLOT2 ||
                Op == DAGGER::LOAD_INCOMING2) {
@@ -5928,8 +7577,14 @@ bool checkSegment(Emitter &E,
     // class/link/reuse/offset must match allocator intent exactly.
     if (Op == DAGGER::LDOP16 || Op == DAGGER::LDOPX) {
       if (int(MI->getOperand(1).getImm()) != In.DescMode ||
-          int(MI->getOperand(2).getImm()) != 0)
+          int(MI->getOperand(2).getImm()) != In.DescStream ||
+          int(MI->getOperand(3).getImm()) != In.DescKind)
         return false;
+      if (In.DescStream < 0 || In.DescStream > 7)
+        return false;
+      if (In.DescKind == 3 &&
+          (In.DescMode != 0 || In.DescDep != 0 || In.DescReuse))
+        return false; // kind=3: mode none, dep MBZ (section 7.5)
       if (Op == DAGGER::LDOP16) {
         if (In.DescReuse || In.DescDep != 0)
           return false;
@@ -5979,7 +7634,8 @@ bool checkSegment(Emitter &E,
     if (Op == DAGGER::LDOP16 || Op == DAGGER::LDOPX) {
       if (!In.DescReuse)
         PhaseQueue[13].push_back(In.DescId);
-      Window.push_back(In.DstValue);
+      if (In.DescKind != 3)
+        Window.push_back(In.DstValue);
     } else if (Op == DAGGER::STOP16 || Op == DAGGER::STOPX) {
       if (!In.DescReuse)
         PhaseQueue[14].push_back(In.DescId);
@@ -6031,6 +7687,58 @@ bool checkSegment(Emitter &E,
           noteHandWrite(Cursor >> 5, Hand);
           if ((Cursor >> 5) == 0 && Hand == 0)
             Hand0Written = true;
+        }
+      }
+    }
+    // Stream config field validation (stage 4e, ruling 8): PUSH /
+    // POP sysop ranges, PFCONF slot/form, LDESC template count
+    // and per-template validation (valid templates form 0/1,
+    // sparse slots exactly valid=0 as emitted).
+    if (Op == DAGGER::PUSH16 || Op == DAGGER::POP16) {
+      int Sys = int(MI->getOperand(0).getImm());
+      int Lo = Op == DAGGER::PUSH16 ? 6 : 14;
+      if (Sys < Lo || Sys > Lo + 7 || In.StreamRegion < 0)
+        return false;
+      StreamRegionPlan &P = E.A.StreamRegions[In.StreamRegion];
+      if (Sys - Lo + 1 != P.N)
+        return false;
+    }
+    if (Op == DAGGER::PFCONF) {
+      int Slot = int(MI->getOperand(1).getImm());
+      int Form = int(MI->getOperand(3).getImm());
+      if (Slot < 1 || Slot > 7 || Form < 0 || Form > 1 ||
+          Slot != In.StreamSlot || In.StreamRegion < 0)
+        return false;
+      StreamRegionPlan &P = E.A.StreamRegions[In.StreamRegion];
+      bool Found = false;
+      for (StreamDescPlan &D : P.Descs)
+        if (D.Slot == Slot && !D.ViaLdesc) {
+          Found = Form == D.Form &&
+                  MI->getOperand(4).getImm() == D.Stride &&
+                  MI->getOperand(5).getImm() == D.CountField &&
+                  MI->getOperand(6).getImm() == D.Intent;
+        }
+      if (!Found)
+        return false;
+    }
+    if (Op == DAGGER::LDESC) {
+      if (In.StreamRegion < 0)
+        return false;
+      StreamRegionPlan &P = E.A.StreamRegions[In.StreamRegion];
+      if (int(MI->getOperand(2).getImm()) != P.N - 1 ||
+          int(MI->getNumOperands()) != 3 + P.N ||
+          int(In.StreamTemplates.size()) != P.N)
+        return false;
+      for (int I = 0; I < P.N; ++I) {
+        uint64_t T = uint64_t(MI->getOperand(3 + I).getImm());
+        if (T != In.StreamTemplates[I])
+          return false;
+        if (T & 1) {
+          int Form = int((T >> 2) & 3);
+          if (Form > 1)
+            return false; // ruling 8 template validation
+        } else if (T != 0) {
+          return false; // sparse slot must be exactly valid=0
         }
       }
     }
@@ -6088,6 +7796,150 @@ bool checkSegment(Emitter &E,
         Stack[Stack.size() - 1 - T.TargetDist] != Identity)
       return false;
     ExitState[T.Cross] = {CV.AgreedHand, T.TargetDist};
+  }
+  return true;
+}
+
+// Stream checker re-walk (stage 4e): function-level verification
+// over the emitted instructions and the stream plan. Window id
+// validity at trigger points (slot + inner-region renumbering),
+// PUSH/POP balance per region by CFG depth dataflow, granularity
+// agreement across a descriptor's triggers, LDESC template
+// validation against the plan (ruling 8), and config/pop segment
+// identity. Any failure rejects the attempt; the driver retries
+// without streams.
+bool checkStreams(Allocator &A,
+                  SmallVector<Emitter *, 32> &Emitters,
+                  int &FailedSeg) {
+  if (A.StreamRegions.empty())
+    return true;
+  for (int Ri = 0, E = A.StreamRegions.size(); Ri < E; ++Ri) {
+    StreamRegionPlan &P = A.StreamRegions[Ri];
+    // Config sequence identity in the config segment.
+    Emitter *CE = Emitters[P.ConfigSeg];
+    if (!CE) {
+      FailedSeg = P.ConfigSeg;
+      return false;
+    }
+    int Push = 0, Ldesc = 0, Pfconf = 0;
+    for (MachineInstr *MI : CE->Emitted) {
+      Intent &In = CE->Intents[MI];
+      if (In.StreamRegion != Ri)
+        continue;
+      if (In.StreamKind == 0) Push++;
+      else if (In.StreamKind == 1) Ldesc++;
+      else if (In.StreamKind == 2) Pfconf++;
+    }
+    int WantPfconf = 0;
+    for (StreamDescPlan &D : P.Descs)
+      if (!D.ViaLdesc)
+        WantPfconf++;
+    if (Push != (P.UseLdesc ? 0 : 1) || Ldesc != (P.UseLdesc ? 1 : 0) ||
+        Pfconf != WantPfconf) {
+      FailedSeg = P.ConfigSeg;
+      return false;
+    }
+    // POP identity: exactly the planned segments, once each.
+    std::set<int> WantPop(P.PopSegs.begin(), P.PopSegs.end());
+    std::set<int> GotPop;
+    for (Emitter *Em : Emitters) {
+      if (!Em)
+        continue;
+      for (MachineInstr *MI : Em->Emitted) {
+        Intent &In = Em->Intents[MI];
+        if (In.StreamRegion == Ri && In.StreamKind == 3) {
+          if (!GotPop.insert(Em->S.SegIdx).second) {
+            FailedSeg = Em->S.SegIdx;
+            return false;
+          }
+        }
+      }
+    }
+    if (GotPop != WantPop) {
+      FailedSeg = P.ConfigSeg;
+      return false;
+    }
+    // Trigger validity and granularity agreement.
+    for (StreamDescPlan &D : P.Descs) {
+      if (D.Slot < 1 || D.Slot > P.N || D.Form > 1) {
+        FailedSeg = P.ConfigSeg;
+        return false;
+      }
+      for (auto &T : D.Triggers) {
+        Node &TN = A.Segments[T.first].Nodes[T.second];
+        if (TN.StreamId < 1 || TN.StreamId > 7 ||
+            TN.StreamRegion != Ri ||
+            int(TN.Aux & 0xFF) != D.Bytes) {
+          FailedSeg = T.first;
+          return false;
+        }
+        Emitter *TE = Emitters[T.first];
+        if (!TE) {
+          FailedSeg = T.first;
+          return false;
+        }
+        bool Found = false;
+        for (MachineInstr *MI : TE->Emitted) {
+          Intent &In = TE->Intents[MI];
+          if (In.DescNode == T.second &&
+              (MI->getOpcode() == DAGGER::LDOP16 ||
+               MI->getOpcode() == DAGGER::LDOPX)) {
+            Found = In.DescStream == TN.StreamId &&
+                    In.DescKind != 3;
+          }
+        }
+        if (!Found) {
+          FailedSeg = T.first;
+          return false;
+        }
+      }
+    }
+    // Balance: depth dataflow over the CFG with config +1 in the
+    // preheader and POP -1 in each POP segment's block.
+    std::map<MachineBasicBlock *, int> Delta;
+    Delta[P.Preheader] += 1;
+    for (int SegIdx : P.PopSegs)
+      Delta[A.Segments[SegIdx].MBB] -= 1;
+    std::map<MachineBasicBlock *, int> DepthIn;
+    DepthIn[&A.MF.front()] = 0;
+    bool Bad = false;
+    for (int Iter = 0; Iter < 64 && !Bad; ++Iter) {
+      bool Any = false;
+      for (MachineBasicBlock *B : A.Blocks) {
+        auto It = DepthIn.find(B);
+        if (It == DepthIn.end())
+          continue;
+        int Out = It->second + Delta[B];
+        if (Out < 0 || Out > 1)
+          Bad = true;
+        for (MachineBasicBlock *Succ : B->successors()) {
+          auto SIt = DepthIn.find(Succ);
+          if (SIt == DepthIn.end()) {
+            DepthIn[Succ] = Out;
+            Any = true;
+          } else if (SIt->second != Out)
+            Bad = true;
+        }
+      }
+      if (!Any)
+        break;
+    }
+    if (!Bad) {
+      LoopInfo &L = A.Loops[P.LoopIdx];
+      if (DepthIn[P.Preheader] != 0 || DepthIn[L.Header] != 1)
+        Bad = true;
+      for (MachineBasicBlock *B : L.Blocks)
+        if (DepthIn[B] != 1)
+          Bad = true;
+      for (MachineBasicBlock *B : A.Blocks)
+        for (MachineInstr &MI : *B)
+          if (MI.getOpcode() == DAGGER::RET && DepthIn[B] != 0)
+            Bad = true;
+    }
+    if (Bad) {
+      FailedSeg = P.ConfigSeg;
+      return false;
+    }
   }
   return true;
 }
@@ -6323,7 +8175,7 @@ void mergeStats(Stats &Dst, const Stats &Src) {
 struct DAGGERAllocPass : public MachineFunctionPass {
   static char ID;
   DAGGERAllocPass() : MachineFunctionPass(ID) {}
-  StringRef getPassName() const override { return "DAGGER allocation 4d"; }
+  StringRef getPassName() const override { return "DAGGER allocation 4e"; }
   bool runOnMachineFunction(MachineFunction &MF) override;
 };
 char DAGGERAllocPass::ID = 0;
@@ -6344,6 +8196,14 @@ bool DAGGERAllocPass::runOnMachineFunction(MachineFunction &MF) {
   long CumulativeFunctionFallback = 0, CumulativeCheckerRejected = 0;
   long CumulativeCheckerFailed = 0, CumulativeLaneFallback = 0;
   std::set<int> ForcedSingleSegs;
+  // Stage 4e: stream-plan removal is the first fallback step;
+  // edge-split blocks persist across attempts (real CFG blocks).
+  bool ForcedNoStreams = false;
+  long CumulativeStreamFallback = 0;
+  long CumulativeStreamCheckerRejected = 0;
+  long CumulativeStreamSplitEdges = 0;
+  std::set<MachineBasicBlock *> StreamPopBlocks;
+  std::map<MachineBasicBlock *, MachineBasicBlock *> StreamPopPred;
 
   for (int Attempt = 0; Attempt < 512; ++Attempt) {
     Stats AttemptSt;
@@ -6355,6 +8215,44 @@ bool DAGGERAllocPass::runOnMachineFunction(MachineFunction &MF) {
     A.discoverCross();
     A.decideResidence();
     A.prepareSegments();
+    if (streamsEnabled() && !ForcedNoStreams && !FunctionFallback) {
+      A.StreamPopBlocks = StreamPopBlocks;
+      A.StreamPopPred = StreamPopPred;
+      if (!A.planStreams()) {
+        // Edge-split shared exits so POP runs only on the leaving
+        // edge, then restart the attempt on the split CFG.
+        std::set<std::pair<MachineBasicBlock *, MachineBasicBlock *>>
+            Done;
+        for (auto &E : A.NeedEdgeSplits) {
+          if (!Done.insert(E).second)
+            continue;
+          MachineBasicBlock *Pred = E.first, *Succ = E.second;
+          MachineBasicBlock *New =
+              MF.CreateMachineBasicBlock(Pred->getBasicBlock());
+          MF.insert(std::next(MachineFunction::iterator(Pred)), New);
+          New->addSuccessor(Succ);
+          Pred->replaceSuccessor(Succ, New);
+          for (MachineInstr &MI : *Succ)
+            if (MI.getOpcode() == TargetOpcode::PHI)
+              for (unsigned I = 1, N = MI.getNumOperands(); I + 1 < N;
+                   I += 2)
+                if (MI.getOperand(I + 1).isMBB() &&
+                    MI.getOperand(I + 1).getMBB() == Pred)
+                  MI.getOperand(I + 1).setMBB(New);
+          for (MachineInstr &MI : *Pred)
+            for (MachineOperand &MO : MI.operands())
+              if (MO.isMBB() && MO.getMBB() == Succ)
+                MO.setMBB(New);
+          BuildMI(*New, New->end(), DebugLoc(),
+                  MF.getSubtarget().getInstrInfo()->get(DAGGER::JMPX))
+              .addImm(0).addImm(SrcZero).addMBB(Succ);
+          StreamPopBlocks.insert(New);
+          StreamPopPred[New] = Pred;
+          CumulativeStreamSplitEdges++;
+        }
+        continue;
+      }
+    }
 
     struct Plan {
       bool Ok = false;
@@ -6434,6 +8332,42 @@ bool DAGGERAllocPass::runOnMachineFunction(MachineFunction &MF) {
     }
 
     auto escalate = [&](int SegIdx) {
+      // Stage 4e: stream-plan removal precedes block fallback of
+      // a stream segment (config/trigger/POP balance is a
+      // whole-function property), but ordinary value homing runs
+      // first: a segment failure unrelated to streams must not
+      // lose the plan (the loop segment of a directed single
+      // stream needs one homing retry on its first attempt).
+      auto isStreamSeg = [&](int Idx) {
+        if (Idx < 0)
+          return false;
+        for (StreamRegionPlan &P : A.StreamRegions) {
+          if (P.ConfigSeg == Idx ||
+              llvm::is_contained(P.PopSegs, Idx))
+            return true;
+          for (StreamDescPlan &D : P.Descs)
+            for (auto &T : D.Triggers)
+              if (T.first == Idx)
+                return true;
+        }
+        return false;
+      };
+      if (A.StreamsPlanned && !ForcedNoStreams && isStreamSeg(SegIdx) &&
+          A.Segments[SegIdx].MultiLane == false) {
+        // Config/POP segment failure drops the plan immediately;
+        // trigger-segment failure first tries value homing below
+        // (it is usually an ordinary allocation failure).
+        bool ConfigOrPop = false;
+        for (StreamRegionPlan &P : A.StreamRegions)
+          if (P.ConfigSeg == SegIdx ||
+              llvm::is_contained(P.PopSegs, SegIdx))
+            ConfigOrPop = true;
+        if (ConfigOrPop) {
+          ForcedNoStreams = true;
+          CumulativeStreamFallback++;
+          return;
+        }
+      }
       // Stage 4d: a failing multi-lane segment first falls back to
       // single-lane (partition declined), before value homing.
       if (SegIdx >= 0 && A.Segments[SegIdx].MultiLane &&
@@ -6471,6 +8405,12 @@ bool DAGGERAllocPass::runOnMachineFunction(MachineFunction &MF) {
           return;
         }
         if (!FallbackBlocks.count(S.MBB)) {
+          if (A.StreamsPlanned && !ForcedNoStreams &&
+              isStreamSeg(SegIdx)) {
+            ForcedNoStreams = true;
+            CumulativeStreamFallback++;
+            return;
+          }
           FallbackBlocks.insert(S.MBB);
           CumulativeBlockFallback++;
           // Values crossing a fallback block must home: its expansion
@@ -6701,6 +8641,28 @@ bool DAGGERAllocPass::runOnMachineFunction(MachineFunction &MF) {
             Vec.insert(llvm::find(Vec, Wr) + 1, Cap);
             Corrupted = true;
           }
+        } else if (allocCorruptMode() == 6) {
+          // Corrupt one trigger stream field (or an LDESC
+          // template form); the stream checker must reject it.
+          for (MachineInstr *MI : E->Emitted) {
+            unsigned Op = MI->getOpcode();
+            if ((Op == DAGGER::LDOP16 || Op == DAGGER::LDOPX) &&
+                MI->getOperand(2).getImm() != 0) {
+              MI->getOperand(2).setImm(
+                  MI->getOperand(2).getImm() % 7 + 1);
+              Corrupted = true;
+              break;
+            }
+          }
+          if (!Corrupted)
+            for (MachineInstr *MI : E->Emitted)
+              if (MI->getOpcode() == DAGGER::LDESC &&
+                  MI->getNumOperands() > 3) {
+                int64_t T = MI->getOperand(3).getImm();
+                MI->getOperand(3).setImm(T | (2 << 2) | 1);
+                Corrupted = true;
+                break;
+              }
         } else if (allocCorruptMode() == 3) {
           // Corrupt one contract field: dep/class/link/reuse offset
           // on an X-form descriptor, else the mode of a 16-bit load.
@@ -6799,6 +8761,14 @@ bool DAGGERAllocPass::runOnMachineFunction(MachineFunction &MF) {
         }
       }
     }
+    if (CheckOk && A.StreamsPlanned) {
+      int StreamFailedSeg = -1;
+      if (!checkStreams(A, Emitters, StreamFailedSeg)) {
+        CheckOk = false;
+        CheckFailedSeg = StreamFailedSeg;
+        CumulativeStreamCheckerRejected++;
+      }
+    }
     if (!CheckOk) {
       if (allocCorruptMode() != 0 && Corrupted)
         CumulativeCheckerRejected++;
@@ -6810,7 +8780,26 @@ bool DAGGERAllocPass::runOnMachineFunction(MachineFunction &MF) {
             MI->eraseFromParent();
           delete E;
         }
-      if (allocCorruptMode() != 0 && CheckFailedSeg >= 0 &&
+      if (A.StreamsPlanned && !ForcedNoStreams &&
+          (allocCorruptMode() == 6 || CheckFailedSeg < 0 ||
+           [&] {
+             for (StreamRegionPlan &P : A.StreamRegions) {
+               if (P.ConfigSeg == CheckFailedSeg ||
+                   llvm::is_contained(P.PopSegs, CheckFailedSeg))
+                 return true;
+               for (StreamDescPlan &D : P.Descs)
+                 for (auto &T : D.Triggers)
+                   if (T.first == CheckFailedSeg)
+                     return true;
+             }
+             return false;
+           }())) {
+        // Checker failure in a stream segment (or stream
+        // corruption): drop streams and retry (pfsp balance is
+        // whole-function).
+        ForcedNoStreams = true;
+        CumulativeStreamFallback++;
+      } else if (allocCorruptMode() != 0 && CheckFailedSeg >= 0 &&
           !FallbackBlocks.count(A.Segments[CheckFailedSeg].MBB)) {
         // Corruption test signature: block fallback, as in 4a.
         MachineBasicBlock *B = A.Segments[CheckFailedSeg].MBB;
@@ -6866,6 +8855,9 @@ bool DAGGERAllocPass::runOnMachineFunction(MachineFunction &MF) {
     St.CheckerRejected += CumulativeCheckerRejected;
     St.CheckerFailed += CumulativeCheckerFailed;
     St.LaneFallback += CumulativeLaneFallback;
+    St.StreamFallback += CumulativeStreamFallback;
+    St.StreamCheckerRejected += CumulativeStreamCheckerRejected;
+    St.StreamSplitEdges += CumulativeStreamSplitEdges;
     if (allocStatsEnabled()) {
       errs() << "DAGGER-ALLOC-STATS fn=" << MF.getName()
              << " segments=" << St.Segments << " nodes=" << St.Nodes
@@ -6964,6 +8956,40 @@ bool DAGGERAllocPass::runOnMachineFunction(MachineFunction &MF) {
              << " lane_load_other_centi=" << St.LaneLoadOtherCenti
              << " lanes_used_max=" << St.LanesUsedMax
              << " lane_activity=" << St.LaneActivity
+             << " stream_candidates=" << St.StreamCandidates
+             << " stream_regions=" << St.StreamRegions
+             << " streams=" << St.Streams
+             << " stream_triggers=" << St.StreamTriggers
+             << " stream_ldesc=" << St.StreamLdesc
+             << " stream_pfconf=" << St.StreamPfconf
+             << " stream_push=" << St.StreamPush
+             << " stream_pop=" << St.StreamPop
+             << " stream_sparse=" << St.StreamSparse
+             << " stream_kind3=" << St.StreamKind3
+             << " stream_config_bytes=" << St.StreamConfigBytes
+             << " stream_config_insns=" << St.StreamConfigInsns
+             << " stream_split_edges=" << St.StreamSplitEdges
+             << " stream_fallback=" << St.StreamFallback
+             << " stream_checker_rejected="
+             << St.StreamCheckerRejected
+             << " stream_loops=" << St.StreamLoops
+             << " stream_decline_volatile="
+             << St.StreamDeclineVolatile
+             << " stream_decline_frame=" << St.StreamDeclineFrame
+             << " stream_decline_unknown_trip="
+             << St.StreamDeclineUnknownTrip
+             << " stream_decline_short_trip="
+             << St.StreamDeclineShortTrip
+             << " stream_decline_footprint="
+             << St.StreamDeclineFootprint
+             << " stream_decline_nonaffine="
+             << St.StreamDeclineNonaffine
+             << " stream_decline_shape=" << St.StreamDeclineShape
+             << " stream_decline_window=" << St.StreamDeclineWindow
+             << " stream_decline_base=" << St.StreamDeclineBase
+             << " stream_decline_stride=" << St.StreamDeclineStride
+             << " stream_decline_store_only="
+             << St.StreamDeclineStoreOnly
              << "\n";
     }
     break;

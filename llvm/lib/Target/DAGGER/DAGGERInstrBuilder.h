@@ -148,13 +148,14 @@ inline int sizeCode(unsigned Bytes) {
 inline void emitLoadDesc(MachineBasicBlock &MBB,
                          MachineBasicBlock::iterator It, const DebugLoc &DL,
                          unsigned Bytes, int Kind, int Mode = 1, int Dep = 0,
-                         bool Reuse = false, int Offset = 0) {
+                         bool Reuse = false, int Offset = 0,
+                         int Stream = 0) {
   if (!Reuse && Dep == 0)
     emit(MBB, It, DL, DAGGER::LDOP16,
-         {sizeCode(Bytes), Mode, /*stream*/ 0, Kind});
+         {sizeCode(Bytes), Mode, Stream, Kind});
   else
     emit(MBB, It, DL, DAGGER::LDOPX,
-         {sizeCode(Bytes), Mode, /*stream*/ 0, Kind, Dep, Reuse ? 1 : 0,
+         {sizeCode(Bytes), Mode, Stream, Kind, Dep, Reuse ? 1 : 0,
           Offset});
 }
 
