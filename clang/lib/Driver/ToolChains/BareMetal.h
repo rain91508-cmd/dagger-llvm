@@ -40,6 +40,10 @@ public:
                            const llvm::opt::ArgList &Args);
   bool hasValidGCCInstallation() const { return IsGCCInstallationValid; }
   bool isBareMetal() const override { return true; }
+  const char *getDefaultLinker() const override {
+    // DAGGER objects only link with ld.lld (elf64ldagger emulation).
+    return getTriple().getArch() == llvm::Triple::dagger64 ? "ld.lld" : "ld";
+  }
   bool isCrossCompiling() const override { return true; }
   bool HasNativeLLVMSupport() const override { return true; }
   bool isPICDefault() const override { return false; }
@@ -48,6 +52,11 @@ public:
   }
   bool isPICDefaultForced() const override { return false; }
   bool SupportsProfiling() const override { return false; }
+  bool IsMathErrnoDefault() const override {
+    // DAGGER is freestanding with no errno; FP builtins select to FP48
+    // forms instead of libm calls that would set errno.
+    return getTriple().getArch() != llvm::Triple::dagger64;
+  }
 
   StringRef getOSLibName() const override { return "baremetal"; }
 

@@ -92,6 +92,10 @@ bool llvm::expandDAGGERFramePseudo(MachineBasicBlock::iterator II) {
   };
 
   switch (Opcode) {
+  case TargetOpcode::LIFETIME_START:
+  case TargetOpcode::LIFETIME_END:
+    // Lifetime markers carry a frame index but no code; drop them.
+    break;
   case DAGGER::LOAD_SLOT: {
     int FI = MI.getOperand(0).getIndex();
     loadFromSPOffset(frameOffsetFromSP(MF, FI, MI.getOperand(1).getImm()));

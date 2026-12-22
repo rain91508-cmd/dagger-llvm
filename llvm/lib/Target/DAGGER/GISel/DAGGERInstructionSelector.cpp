@@ -492,6 +492,243 @@ bool DAGGERInstructionSelector::select(MachineInstr &MI) {
     E.storeFromHand(reg(0), 1);
     break;
   }
+
+  case TargetOpcode::G_FADD:
+  case TargetOpcode::G_FSUB:
+  case TargetOpcode::G_FMUL:
+  case TargetOpcode::G_FDIV:
+  case TargetOpcode::G_FMINNUM:
+  case TargetOpcode::G_FMAXNUM: {
+    // FP48 binary64 forms, rm = DYN (7). f32 widens both operands to
+    // binary64 and narrows the result (exact under RNE); the narrowed
+    // bits are sign-extended to canonical slot form.
+    unsigned FPOp = 0;
+    switch (Opcode) {
+    case TargetOpcode::G_FADD: FPOp = DAGGER::FADD; break;
+    case TargetOpcode::G_FSUB: FPOp = DAGGER::FSUB; break;
+    case TargetOpcode::G_FMUL: FPOp = DAGGER::FMUL; break;
+    case TargetOpcode::G_FDIV: FPOp = DAGGER::FDIV; break;
+    case TargetOpcode::G_FMINNUM: FPOp = DAGGER::FMIN; break;
+    case TargetOpcode::G_FMAXNUM: FPOp = DAGGER::FMAX; break;
+    }
+    bool IsF32 = E.widthOf(reg(0)) == 32;
+    E.loadToHand(reg(1), 1);
+    if (IsF32)
+      E.raw(DAGGER::FCVT_D_S, {0, dstDual(1), srcHand(1, 0)});
+    E.loadSlot(reg(2));
+    int64_t Src2 = srcWindow();
+    if (IsF32) {
+      emitMoveToHand(MBB, It, DL, 2, srcWindow());
+      E.raw(DAGGER::FCVT_D_S, {0, dstDual(2), srcHand(2, 0)});
+      Src2 = srcHand(2, 0);
+    }
+    E.raw(FPOp, {0, dstDual(1), srcHand(1, 0), Src2, /*rm dyn*/ 7});
+    if (IsF32) {
+      E.raw(DAGGER::FCVT_S_D, {0, dstDual(1), srcHand(1, 0)});
+      E.sextHand(1, 32);
+    }
+    E.storeFromHand(reg(0), 1);
+    break;
+  }
+  case TargetOpcode::G_FSQRT: {
+    bool IsF32 = E.widthOf(reg(0)) == 32;
+    E.loadToHand(reg(1), 1);
+    if (IsF32)
+      E.raw(DAGGER::FCVT_D_S, {0, dstDual(1), srcHand(1, 0)});
+    // src2 field is MBZ (operand 3 is a dummy the form table ignores).
+    E.raw(DAGGER::FSQRT, {0, dstDual(1), srcHand(1, 0), 0, /*rm dyn*/ 7});
+    if (IsF32) {
+      E.raw(DAGGER::FCVT_S_D, {0, dstDual(1), srcHand(1, 0)});
+      E.sextHand(1, 32);
+    }
+    E.storeFromHand(reg(0), 1);
+    break;
+  }
+  case TargetOpcode::G_FMA:
+  case TargetOpcode::G_FMAD: {
+    // RR3 FMA over binary64, rounding per frm (no rm field). fmuladd
+    // permits fusion, so both opcodes select to the fused form.
+    bool IsF32 = E.widthOf(reg(0)) == 32;
+    E.loadToHand(reg(1), 1);
+    if (IsF32)
+      E.raw(DAGGER::FCVT_D_S, {0, dstDual(1), srcHand(1, 0)});
+    E.loadToHand(reg(2), 2);
+    if (IsF32)
+      E.raw(DAGGER::FCVT_D_S, {0, dstDual(2), srcHand(2, 0)});
+    E.loadSlot(reg(3));
+    int64_t Src3 = srcWindow();
+    if (IsF32) {
+      emitMoveToHand(MBB, It, DL, 4, srcWindow());
+      E.raw(DAGGER::FCVT_D_S, {0, dstDual(4), srcHand(4, 0)});
+      Src3 = srcHand(4, 0);
+    }
+    E.raw(DAGGER::FMA, {0, dstDual(1), srcHand(1, 0), srcHand(2, 0), Src3});
+    if (IsF32) {
+      E.raw(DAGGER::FCVT_S_D, {0, dstDual(1), srcHand(1, 0)});
+      E.sextHand(1, 32);
+    }
+    E.storeFromHand(reg(0), 1);
+    break;
+  }
+  case TargetOpcode::G_FCMP: {
+    auto Pred = static_cast<CmpInst::Predicate>(MI.getOperand(1).getPredicate());
+    bool IsF32 = E.widthOf(reg(2)) == 32;
+    E.loadToHand(reg(2), 1); // a
+    if (IsF32)
+      E.raw(DAGGER::FCVT_D_S, {0, dstDual(1), srcHand(1, 0)});
+    E.loadToHand(reg(3), 2); // b
+    if (IsF32)
+      E.raw(DAGGER::FCVT_D_S, {0, dstDual(2), srcHand(2, 0)});
+    // Terms accumulate in h5; each compare lands in h4. FEQ/FLT/FLE are
+    // the only predicate forms; the rest compose (unordered = either
+    // operand NaN, tested by self-equality).
+    struct Term { unsigned Op; int X, Y; bool And; };
+    SmallVector<Term, 3> Terms;
+    bool InitOne = false, FinalXor = false;
+    auto Uno = [&]() {
+      Terms.push_back({DAGGER::FEQ, 1, 1, true});
+      Terms.push_back({DAGGER::FEQ, 2, 2, true});
+    };
+    switch (Pred) {
+    case CmpInst::FCMP_FALSE:
+      break;
+    case CmpInst::FCMP_TRUE:
+      InitOne = true;
+      break;
+    case CmpInst::FCMP_OEQ:
+      Terms.push_back({DAGGER::FEQ, 1, 2, false});
+      break;
+    case CmpInst::FCMP_OLT:
+      Terms.push_back({DAGGER::FLT, 1, 2, false});
+      break;
+    case CmpInst::FCMP_OLE:
+      Terms.push_back({DAGGER::FLE, 1, 2, false});
+      break;
+    case CmpInst::FCMP_OGT:
+      Terms.push_back({DAGGER::FLT, 2, 1, false});
+      break;
+    case CmpInst::FCMP_OGE:
+      Terms.push_back({DAGGER::FLE, 2, 1, false});
+      break;
+    case CmpInst::FCMP_ONE:
+      Terms.push_back({DAGGER::FLT, 1, 2, false});
+      Terms.push_back({DAGGER::FLT, 2, 1, false});
+      break;
+    case CmpInst::FCMP_ORD:
+      InitOne = true;
+      Uno();
+      break;
+    case CmpInst::FCMP_UNO:
+      InitOne = true;
+      Uno();
+      FinalXor = true;
+      break;
+    case CmpInst::FCMP_UEQ:
+    case CmpInst::FCMP_ULT:
+    case CmpInst::FCMP_ULE:
+    case CmpInst::FCMP_UGT:
+    case CmpInst::FCMP_UGE:
+    case CmpInst::FCMP_UNE:
+      break; // composed after the switch
+    default:
+      return false;
+    }
+    if (Pred == CmpInst::FCMP_UEQ || Pred == CmpInst::FCMP_ULT ||
+        Pred == CmpInst::FCMP_ULE || Pred == CmpInst::FCMP_UGT ||
+        Pred == CmpInst::FCMP_UGE || Pred == CmpInst::FCMP_UNE) {
+      // result = orderedPredicate OR unordered, where
+      // unordered = !(a==a AND b==b). Compute ordered-ness into h5
+      // first (AND of self-equalities), negate it, then OR the
+      // ordered predicate term. UNE is just NOT(a==b).
+      Terms.clear();
+      if (Pred == CmpInst::FCMP_UNE) {
+        Terms.push_back({DAGGER::FEQ, 1, 2, false});
+        FinalXor = true;
+      } else {
+        InitOne = true;
+        Uno();
+        // Emit the AND accumulation, then flip h5 and OR the predicate.
+        emitLi(MBB, It, DL, 5, 1);
+        for (const Term &T : Terms) {
+          E.raw(T.Op, {0, dstDual(4), srcHand(T.X, 0), srcHand(T.Y, 0)});
+          E.raw(DAGGER::AND48, {0, dstDual(5), srcHand(5, 0), srcHand(4, 0)});
+        }
+        emit(MBB, It, DL, DAGGER::XORI32, {0, dstDual(5), srcHand(5, 0), 1});
+        unsigned Op = Pred == CmpInst::FCMP_UEQ   ? DAGGER::FEQ
+                      : Pred == CmpInst::FCMP_ULT ? DAGGER::FLT
+                      : Pred == CmpInst::FCMP_ULE ? DAGGER::FLE
+                      : Pred == CmpInst::FCMP_UGT ? DAGGER::FLT
+                                                  : DAGGER::FLE;
+        int X = (Pred == CmpInst::FCMP_UGT || Pred == CmpInst::FCMP_UGE) ? 2 : 1;
+        int Y = X == 1 ? 2 : 1;
+        E.raw(Op, {0, dstDual(4), srcHand(X, 0), srcHand(Y, 0)});
+        E.raw(DAGGER::OR48, {0, dstDual(5), srcHand(5, 0), srcHand(4, 0)});
+        E.storeFromHand(reg(0), 5);
+        break;
+      }
+    }
+    emitLi(MBB, It, DL, 5, InitOne ? 1 : 0);
+    for (const Term &T : Terms) {
+      E.raw(T.Op, {0, dstDual(4), srcHand(T.X, 0), srcHand(T.Y, 0)});
+      E.raw(T.And ? DAGGER::AND48 : DAGGER::OR48,
+            {0, dstDual(5), srcHand(5, 0), srcHand(4, 0)});
+    }
+    if (FinalXor)
+      emit(MBB, It, DL, DAGGER::XORI32, {0, dstDual(5), srcHand(5, 0), 1});
+    E.storeFromHand(reg(0), 5);
+    break;
+  }
+  case TargetOpcode::G_FPEXT: {
+    // f32 -> f64. FCVT.D.S reads the low 32 bits, ignoring the rest.
+    E.loadToHand(reg(1), 1);
+    E.raw(DAGGER::FCVT_D_S, {0, dstDual(1), srcHand(1, 0)});
+    E.storeFromHand(reg(0), 1);
+    break;
+  }
+  case TargetOpcode::G_FPTRUNC: {
+    // f64 -> f32, rounded per frm; result bits sign-extended to
+    // canonical slot form.
+    E.loadToHand(reg(1), 1);
+    E.raw(DAGGER::FCVT_S_D, {0, dstDual(1), srcHand(1, 0)});
+    E.sextHand(1, 32);
+    E.storeFromHand(reg(0), 1);
+    break;
+  }
+  case TargetOpcode::G_FPTOSI:
+  case TargetOpcode::G_FPTOUI: {
+    // FCVT.W.D/FCVT.WU.D convert to 64-bit integers, rounding per frm
+    // and saturating (LLVM leaves overflow poison, so saturation is a
+    // valid refinement). Narrower results truncate to canonical form.
+    bool IsF32 = E.widthOf(reg(1)) == 32;
+    E.loadToHand(reg(1), 1);
+    if (IsF32)
+      E.raw(DAGGER::FCVT_D_S, {0, dstDual(1), srcHand(1, 0)});
+    E.raw(Opcode == TargetOpcode::G_FPTOSI ? DAGGER::FCVT_W_D
+                                           : DAGGER::FCVT_WU_D,
+          {0, dstDual(1), srcHand(1, 0)});
+    if (E.widthOf(reg(0)) < 64)
+      E.sextHand(1, E.widthOf(reg(0)));
+    E.storeFromHand(reg(0), 1);
+    break;
+  }
+  case TargetOpcode::G_SITOFP:
+  case TargetOpcode::G_UITOFP: {
+    // FCVT.D.W/FCVT.D.WU convert from 64-bit integers, rounding per
+    // frm. A narrow unsigned source is masked first (its slot form is
+    // sign-extended); a narrow signed source already is.
+    E.loadToHand(reg(1), 1);
+    if (Opcode == TargetOpcode::G_UITOFP && E.widthOf(reg(1)) < 64)
+      E.maskHand(1, E.widthOf(reg(1)));
+    E.raw(Opcode == TargetOpcode::G_SITOFP ? DAGGER::FCVT_D_W
+                                           : DAGGER::FCVT_D_WU,
+          {0, dstDual(1), srcHand(1, 0)});
+    if (E.widthOf(reg(0)) == 32) {
+      E.raw(DAGGER::FCVT_S_D, {0, dstDual(1), srcHand(1, 0)});
+      E.sextHand(1, 32);
+    }
+    E.storeFromHand(reg(0), 1);
+    break;
+  }
   case TargetOpcode::G_SEXT:
   case TargetOpcode::G_ZEXT:
   case TargetOpcode::G_ANYEXT:
@@ -513,9 +750,10 @@ bool DAGGERInstructionSelector::select(MachineInstr &MI) {
       E.sextHand(1, DstW);
     else if (Opcode == TargetOpcode::G_BITCAST) {
       // Internal canonical form is sign-extended for both integer and
-      // float bits, so bitcast is a raw slot copy (s1 masks to 0/1).
-      if (DstW == 1)
-        E.sextHand(1, 1);
+      // float bits. Normalize explicitly: producers that lower to bit
+      // operations (fabs/fneg/fcopysign) leave the slot zero-extended.
+      if (DstW < 64)
+        E.sextHand(1, DstW);
     }
     E.storeFromHand(reg(0), 1);
     break;

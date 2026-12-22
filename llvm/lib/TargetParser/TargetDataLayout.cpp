@@ -573,6 +573,10 @@ std::string Triple::computeDataLayout(StringRef ABIName) const {
     return computeBPFDataLayout(*this);
   case Triple::csky:
     return computeCSKYDataLayout(*this);
+  case Triple::dagger64:
+    // Pinned by the DAGGER backend/ABI v1: LP64, i64 native width,
+    // 128-bit stack alignment.
+    return "e-m:e-p:64:64-i64:64-i128:128-n64-S128";
   case Triple::dxil:
     return "e-m:e-ve-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-"
            "f32:32-f64:64-n8:16:32:64";

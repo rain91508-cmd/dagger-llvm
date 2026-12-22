@@ -281,7 +281,8 @@ void BareMetal::findMultilibs(const Driver &D, const llvm::Triple &Triple,
 bool BareMetal::handlesTarget(const llvm::Triple &Triple) {
   return arm::isARMEABIBareMetal(Triple) ||
          aarch64::isAArch64BareMetal(Triple) || isRISCVBareMetal(Triple) ||
-         isPPCBareMetal(Triple) || isX86BareMetal(Triple);
+         isPPCBareMetal(Triple) || isX86BareMetal(Triple) ||
+         Triple.getArch() == llvm::Triple::dagger64;
 }
 
 Tool *BareMetal::buildLinker() const {
@@ -354,6 +355,24 @@ void BareMetal::addClangTargetOptions(const ArgList &DriverArgs,
                                       ArgStringList &CC1Args, BoundArch BA,
                                       Action::OffloadKind) const {
   CC1Args.push_back("-nostdsysteminc");
+  if (getTriple().getArch() == llvm::Triple::dagger64) {
+    // DAGGER skeleton limits, diagnosed loudly instead of miscompiled:
+    // no PIC/PIE (absolute addressing only) and no stack protector
+    // (no guard/TLS story). TLS itself is rejected by the front end
+    // (TLSSupported=false); unwind tables default to none above.
+    const Driver &D = getDriver();
+    if (const Arg *A = DriverArgs.getLastArg(options::OPT_fpic,
+                                            options::OPT_fPIC,
+                                            options::OPT_fpie,
+                                            options::OPT_fPIE))
+      D.Diag(diag::err_drv_unsupported_opt_for_target)
+          << A->getSpelling() << "dagger64-unknown-elf";
+    if (const Arg *A = DriverArgs.getLastArg(
+            options::OPT_fstack_protector, options::OPT_fstack_protector_all,
+            options::OPT_fstack_protector_strong))
+      D.Diag(diag::err_drv_unsupported_opt_for_target)
+          << A->getSpelling() << "dagger64-unknown-elf";
+  }
 }
 
 void BareMetal::addLibStdCxxIncludePaths(

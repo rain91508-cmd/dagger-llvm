@@ -8,8 +8,9 @@
 // Skeleton legality: s1/s8/s16/s32/s64/p0/f32/f64 core selected directly
 // by the memory-home templates (narrow values live sign-extended in their
 // 64-bit frame slots; the selector normalizes per operation). s128
-// narrows to s64 pairs (merge/unmerge are slot copies). FP arithmetic,
-// i128 div/rem, and memory intrinsics go to libcalls under ABI v1.
+// narrows to s64 pairs (merge/unmerge are slot copies). FP48 binary64
+// arithmetic is selected directly; i128 div/rem and memory intrinsics
+// go to libcalls under ABI v1.
 // Vectors, atomics, dynamic stack allocation, and TLS are unsupported:
 // the legalizer reports a diagnostic instead of miscompiling.
 //===----------------------------------------------------------------------===//
@@ -63,10 +64,17 @@ DAGGERLegalizerInfo::DAGGERLegalizerInfo(const DAGGERSubtarget &ST) {
   getActionDefinitionsBuilder(G_BITCAST)
       .legalForCartesianProduct({s32, s64, f32, f64, p0},
                                 {s32, s64, f32, f64, p0});
-  getActionDefinitionsBuilder({G_MERGE_VALUES, G_UNMERGE_VALUES})
+  // Merge type 0 is the wide result, unmerge type 0 is the narrow
+  // part; declare both directions (i128 <-> s64 pairs is the load-
+  // bearing case for narrowed i128 arithmetic).
+  getActionDefinitionsBuilder(G_MERGE_VALUES)
       .legalFor({{s64, s32}, {s128, s64}, {s32, s16}, {s16, s8},
                  {s64, s16}, {s64, s8}, {s128, s32}})
       .clampScalar(0, s8, s128);
+  getActionDefinitionsBuilder(G_UNMERGE_VALUES)
+      .legalFor({{s32, s64}, {s64, s128}, {s16, s32}, {s8, s16},
+                 {s16, s64}, {s8, s64}, {s32, s128}})
+      .clampScalar(1, s8, s128);
   getActionDefinitionsBuilder({G_EXTRACT, G_INSERT}).lower();
 
   getActionDefinitionsBuilder(G_CONSTANT)
@@ -111,7 +119,7 @@ DAGGERLegalizerInfo::DAGGERLegalizerInfo(const DAGGERSubtarget &ST) {
   getActionDefinitionsBuilder({G_BSWAP, G_BITREVERSE, G_ROTL, G_ROTR, G_FSHL,
                                G_FSHR, G_SMIN, G_SMAX, G_UMIN, G_UMAX, G_ABS,
                                G_SCMP, G_UCMP, G_SBFX, G_UBFX})
-      .lowerFor({s1, s8, s16, s32, s64})
+      .lowerFor({s1, s8, s16, s32, s64, s128})
       .clampScalar(0, s1, s64);
   getActionDefinitionsBuilder(
       {G_CTPOP, G_CTLZ, G_CTLZ_ZERO_POISON})
@@ -127,24 +135,34 @@ DAGGERLegalizerInfo::DAGGERLegalizerInfo(const DAGGERSubtarget &ST) {
                                G_TRUNC_USAT_U})
       .lower();
 
-  // FP arithmetic/conversion: libcalls under ABI v1 this chunk. FP values
-  // still travel in slots/mailbox as bit patterns (f32 low 32, high zero).
-  getActionDefinitionsBuilder({G_FADD, G_FSUB, G_FMUL, G_FDIV, G_FREM, G_FMA,
-                               G_FMAD, G_FSQRT, G_FSIN, G_FCOS, G_FEXP,
-                               G_FEXP2, G_FLOG, G_FLOG2, G_FLOG10, G_FPOW,
-                               G_FCEIL, G_FFLOOR, G_FRINT, G_FNEARBYINT,
-                               G_FCANONICALIZE, G_FMAXNUM, G_FMINNUM,
-                               G_FMAXIMUM, G_FMINIMUM})
+  // FP arithmetic/comparison/conversion: FP48 binary64 forms selected
+  // directly (rm = DYN, fflags sticky). There are no binary32 forms:
+  // f32 operations widen to binary64, compute, and narrow back, which is
+  // exact under RNE (53 >= 2*24+2 significand bits). What FP48 has no
+  // form for stays a libcall: frem, transcendentals, round-to-integral,
+  // canonicalize, NaN-propagating min/max (FMIN/FMAX are the
+  // NaN-suppressing minimumNum/maximumNum semantics), saturating
+  // conversions, and i128 conversions.
+  getActionDefinitionsBuilder({G_FADD, G_FSUB, G_FMUL, G_FDIV, G_FMA,
+                               G_FMAD, G_FSQRT, G_FMAXNUM, G_FMINNUM})
+      .legalFor({f32, f64});
+  getActionDefinitionsBuilder({G_FREM, G_FSIN, G_FCOS, G_FEXP, G_FEXP2,
+                               G_FLOG, G_FLOG2, G_FLOG10, G_FPOW, G_FCEIL,
+                               G_FFLOOR, G_FRINT, G_FNEARBYINT,
+                               G_FCANONICALIZE, G_FMAXIMUM, G_FMINIMUM})
       .libcallFor({f32, f64});
   getActionDefinitionsBuilder(G_FCMP)
-      .libcallForCartesianProduct({s1}, {f32, f64});
-  getActionDefinitionsBuilder({G_FPTOSI, G_FPTOUI, G_FPTOSI_SAT,
-                               G_FPTOUI_SAT})
+      .legalForCartesianProduct({s1}, {f32, f64});
+  getActionDefinitionsBuilder({G_FPTOSI, G_FPTOUI})
+      .legalForCartesianProduct({s32, s64}, {f32, f64})
+      .libcallForCartesianProduct({s128}, {f32, f64});
+  getActionDefinitionsBuilder({G_FPTOSI_SAT, G_FPTOUI_SAT})
       .libcallForCartesianProduct({s32, s64, s128}, {f32, f64});
   getActionDefinitionsBuilder({G_SITOFP, G_UITOFP})
-      .libcallForCartesianProduct({f32, f64}, {s32, s64, s128});
+      .legalForCartesianProduct({f32, f64}, {s32, s64})
+      .libcallForCartesianProduct({f32, f64}, {s128});
   getActionDefinitionsBuilder({G_FPEXT, G_FPTRUNC})
-      .libcallFor({{f64, f32}, {f32, f64}});
+      .legalFor({{f64, f32}, {f32, f64}});
   getActionDefinitionsBuilder({G_FNEG, G_FABS, G_FCOPYSIGN}).lower();
   getActionDefinitionsBuilder(G_IS_FPCLASS).lower();
 

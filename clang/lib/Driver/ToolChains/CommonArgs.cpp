@@ -661,6 +661,8 @@ const char *tools::getLDMOption(const llvm::Triple &T, const ArgList &Args) {
     return "elf64ve";
   case llvm::Triple::csky:
     return "cskyelf_linux";
+  case llvm::Triple::dagger64:
+    return "elf64ldagger";
   default:
     return nullptr;
   }
