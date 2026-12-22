@@ -46,6 +46,10 @@ class DAGGERSubtarget : public DAGGERGenSubtargetInfo {
 public:
   // Implemented lane count assumed by MC validation; +lanesN narrows it.
   unsigned LaneLimit = 8;
+  // Fiber registers per lane the allocator may use (ruling D3).
+  // SubtargetFeature values max-combine into this field, so the
+  // default is 0 = encoding maximum 32 (allocator interprets).
+  unsigned FiberBudget = 0;
 
   DAGGERSubtarget(const Triple &TT, StringRef CPU, StringRef FS,
                   const DAGGERTargetMachine &TM);

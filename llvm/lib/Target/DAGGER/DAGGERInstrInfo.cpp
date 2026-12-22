@@ -70,6 +70,31 @@ static int64_t frameOffsetFromSP(const MachineFunction &MF, int FI,
          Addend;
 }
 
+
+// LI into HAND h3 at absolute placement Abs (fiber register untouched).
+static void emitLiHand3(MachineBasicBlock &MBB,
+                        MachineBasicBlock::iterator It, const DebugLoc &DL,
+                        int64_t Abs, int64_t Val) {
+  if (Val >= -(1LL << 25) && Val < (1LL << 25)) {
+    emit(MBB, It, DL, DAGGER::LI48, {Abs, dstHand(3), Val});
+    return;
+  }
+  if (Val >= -(1LL << 41) && Val < (1LL << 41)) {
+    emit(MBB, It, DL, DAGGER::LI64, {Abs, dstHand(3), Val});
+    return;
+  }
+  uint64_t U = static_cast<uint64_t>(Val);
+  emit(MBB, It, DL, DAGGER::LI48,
+       {Abs, dstHand(3), static_cast<int64_t>(static_cast<int16_t>(U >> 48))});
+  for (int Shift = 32; Shift >= 0; Shift -= 16) {
+    emit(MBB, It, DL, DAGGER::SLLI32, {0, dstHand(3), srcHand(3, 0), 16});
+    uint64_t Chunk = (U >> Shift) & 0xFFFF;
+    if (Chunk)
+      emit(MBB, It, DL, DAGGER::ORI48,
+           {Abs, dstHand(3), srcHand(3, 0), static_cast<int64_t>(Chunk)});
+  }
+}
+
 bool llvm::expandDAGGERFramePseudo(MachineBasicBlock::iterator II) {
   MachineInstr &MI = *II;
   MachineBasicBlock &MBB = *MI.getParent();
@@ -160,6 +185,64 @@ bool llvm::expandDAGGERFramePseudo(MachineBasicBlock::iterator II) {
     emitStoreDesc(MBB, II, DL, 8);
     emitPhase(MBB, II, DL, 14, srcHand(4, 0));
     emitPhase(MBB, II, DL, 15, srcHand(1, 0));
+    break;
+  }
+  case DAGGER::LOAD_SLOT2: {
+    // Fiber-safe slot load: frame address into HAND h3 (no fiber write),
+    // descriptor, address phase. Result in the load-result window.
+    int FI = MI.getOperand(0).getIndex();
+    int64_t Off = frameOffsetFromSP(MF, FI, MI.getOperand(1).getImm());
+    int64_t Abs = MI.getOperand(2).getImm();
+    if (Off >= -64 && Off <= 63)
+      emit(MBB, II, DL, DAGGER::ADDI32, {0, dstHand(3), SrcSp, Off});
+    else if (Off >= -32768 && Off <= 32767)
+      emit(MBB, II, DL, DAGGER::ADDI48, {Abs, dstHand(3), SrcSp, Off});
+    else {
+      emitLiHand3(MBB, II, DL, Abs, Off);
+      emit(MBB, II, DL, DAGGER::ADD48,
+           {Abs, dstHand(3), srcHand(3, 0), SrcSp});
+    }
+    emitLoadDesc(MBB, II, DL, 8, 0);
+    emitPhase(MBB, II, DL, 13, srcHand(3, 0));
+    break;
+  }
+  case DAGGER::STORE_SLOT2: {
+    // Descriptor, data phase (source read while its fiber/hand naming is
+    // intact), frame address into HAND h3, address phase.
+    int FI = MI.getOperand(0).getIndex();
+    int64_t Off = frameOffsetFromSP(MF, FI, MI.getOperand(1).getImm());
+    int64_t Src = MI.getOperand(2).getImm();
+    int64_t Abs = MI.getOperand(3).getImm();
+    emitStoreDesc(MBB, II, DL, 8);
+    // Data phase delta-0: allocator guarantees cursor == Abs here.
+    emit(MBB, II, DL, DAGGER::ADDI32, {0, dstHand(15), Src, 0});
+    if (Off >= -64 && Off <= 63)
+      emit(MBB, II, DL, DAGGER::ADDI32, {0, dstHand(3), SrcSp, Off});
+    else if (Off >= -32768 && Off <= 32767)
+      emit(MBB, II, DL, DAGGER::ADDI48, {Abs, dstHand(3), SrcSp, Off});
+    else {
+      emitLiHand3(MBB, II, DL, Abs, Off);
+      emit(MBB, II, DL, DAGGER::ADD48,
+           {Abs, dstHand(3), srcHand(3, 0), SrcSp});
+    }
+    emitPhase(MBB, II, DL, 14, srcHand(3, 0));
+    break;
+  }
+  case DAGGER::ADDR_SLOT_DST: {
+    int FI = MI.getOperand(0).getIndex();
+    int64_t Off = frameOffsetFromSP(MF, FI, MI.getOperand(1).getImm());
+    int64_t Abs = MI.getOperand(2).getImm();
+    int64_t Dst = MI.getOperand(3).getImm();
+    // Always exactly two destination writes (LI + ADD): the allocator
+    // accounts hand distances before frame offsets are known, so the
+    // expansion write count must not depend on the offset magnitude.
+    int Mode = int(Dst >> 4), Payload = int(Dst & 15);
+    if (Off >= -(1LL << 25) && Off < (1LL << 25))
+      emit(MBB, II, DL, DAGGER::LI48, {Abs, Dst, Off});
+    else
+      emit(MBB, II, DL, DAGGER::LI64, {Abs, Dst, Off});
+    int64_t Back = Mode == 0 ? SrcFib : srcHand(Payload, 0);
+    emit(MBB, II, DL, DAGGER::ADD48, {Abs, Dst, Back, SrcSp});
     break;
   }
   default:

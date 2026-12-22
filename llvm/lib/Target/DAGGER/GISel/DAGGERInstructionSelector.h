@@ -36,6 +36,15 @@ class DAGGERInstructionSelector : public InstructionSelector {
   DenseMap<Register, int> PhiTempFI;
   // PHIs already handled as part of their block's parallel copy set.
   DenseSet<const MachineInstr *> HandledPHIs;
+  // Phase 4: memory-descriptor ordinal per generic memory instruction,
+  // assigned in program order in setupMF (GISel selection itself runs
+  // bottom-up, so a counter in select() would reverse ordinal pairing).
+  DenseMap<const MachineInstr *, unsigned> DescOrdinal;
+
+  // Emit virtual DAGGER pseudos for MI (stage 4a); returns false for
+  // barrier operations (calls, phis, branches, ABI transport, s128),
+  // which keep skeleton templates and bound allocation segments.
+  bool tryVirtualize(MachineInstr &MI);
 
 public:
   explicit DAGGERInstructionSelector(const DAGGERSubtarget &STI);

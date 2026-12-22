@@ -14,14 +14,17 @@
 // scheduling), PostRAMachineSinking, ShrinkWrap, MachineLateOptimization
 // (branch folding, tail duplication, copy propagation), ExpandPostRAPseudos,
 // post-RA scheduler, and MachineBlockPlacement are all absent: this
-// PassConfig replaces addMachinePasses wholesale with PEI only (prologue/
+// PassConfig replaces addMachinePasses wholesale with the Phase 4
+// allocator (stage 4a: the scheduler, ruling D5) then PEI (prologue/
 // epilogue insertion + frame pseudo expansion, both order-preserving).
+// No second scheduling/reordering pass may run after the allocator.
 // Selection itself is IRTranslator -> Legalizer -> RegBankSelect ->
 // GlobalInstructionSelect with abort-on-failure (no SelectionDAG fallback:
 // there is no DAG selector, and a silent fallback would be a miscompile).
 //===----------------------------------------------------------------------===//
 
 #include "DAGGERTargetMachine.h"
+#include "DAGGERAlloc.h"
 #include "DAGGERMachineFunctionInfo.h"
 #include "TargetInfo/DAGGERTargetInfo.h"
 #include "llvm/CodeGen/GlobalISel/IRTranslator.h"
@@ -82,9 +85,12 @@ bool DAGGERPassConfig::addGlobalInstructionSelect() {
 }
 
 void DAGGERPassConfig::addMachinePasses() {
-  // PEI only. See the pipeline audit at the top of this file: every other
-  // default machine pass either reorders instructions, rewrites branches,
-  // or allocates registers, all of which break final-form templates.
+  // Phase 4 allocator (stage 4a) then PEI. See the pipeline audit at the
+  // top of this file: every other default machine pass either reorders
+  // instructions, rewrites branches, or allocates registers, all of which
+  // break final-form templates. The allocator is the scheduler; no second
+  // scheduling pass may run after it.
+  addPass(createDAGGERAllocPass());
   addPass(createPrologEpilogInserterPass());
 }
 

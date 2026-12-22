@@ -21,6 +21,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "DAGGERInstructionSelector.h"
+#include "../DAGGERAlloc.h"
 #include "../DAGGERInstrBuilder.h"
 #include "../DAGGERMachineFunctionInfo.h"
 #include "../DAGGERSubtarget.h"
@@ -33,6 +34,7 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/InstrTypes.h"
+#include <functional>
 
 using namespace llvm;
 using namespace llvm::daggeremit;
@@ -67,6 +69,7 @@ struct Emitter {
     int FI = MF.getFrameInfo().CreateStackObject(
         Size, Size == 16 ? Align(16) : Align(8), false);
     SlotFI[Reg] = FI;
+    MF.getInfo<DAGGERMachineFunctionInfo>()->setSlotFI(Reg, FI);
     return FI;
   }
 
@@ -189,6 +192,17 @@ void DAGGERInstructionSelector::setupMF(MachineFunction &MF,
   SlotFI.clear();
   PhiTempFI.clear();
   HandledPHIs.clear();
+  DescOrdinal.clear();
+  {
+    unsigned Ord = 0;
+    for (MachineBasicBlock &B : MF)
+      for (MachineInstr &I : B)
+        if (I.getOpcode() == TargetOpcode::G_LOAD ||
+            I.getOpcode() == TargetOpcode::G_SEXTLOAD ||
+            I.getOpcode() == TargetOpcode::G_ZEXTLOAD ||
+            I.getOpcode() == TargetOpcode::G_STORE)
+          DescOrdinal[&I] = Ord++;
+  }
   // Cursor pinned to lane 0 fiber 0 at every block entry (ruling 35);
   // templates use delta 0 / absolute 0.0 and never move it.
   for (MachineBasicBlock &MBB : MF)
@@ -210,6 +224,11 @@ bool DAGGERInstructionSelector::select(MachineInstr &MI) {
       Opcode != DAGGER::CAPTURE_BYVAL && Opcode != DAGGER::PUBLISH_BYVAL &&
       Opcode != DAGGER::CALL)
     return true;
+
+  if (daggeralloc::allocEnabled() && tryVirtualize(MI)) {
+    MI.eraseFromParent();
+    return true;
+  }
 
   Emitter E(MF, SlotFI, MBB, MachineBasicBlock::iterator(MI));
   auto &It = E.It;
@@ -1080,4 +1099,585 @@ bool DAGGERInstructionSelector::select(MachineInstr &MI) {
 
   MI.eraseFromParent();
   return true;
+}
+
+//===----------------------------------------------------------------------===//
+// Phase 4 stage 4a virtualization: decompose eligible generic operations
+// into virtual DAGGER pseudos (VOP, DAGGERAlloc.h). Canonical-form
+// maintenance (mask/sign-extend) becomes explicit virtual nodes so the
+// allocator sees the true DAG; barrier operations return false and keep
+// skeleton templates, bounding allocation segments (block-entry state is
+// skeleton state: values arrive from and leave to frame slots).
+//===----------------------------------------------------------------------===//
+
+bool DAGGERInstructionSelector::tryVirtualize(MachineInstr &MI) {
+  MachineBasicBlock &MBB = *MI.getParent();
+  MachineFunction &MF = *MBB.getParent();
+  MachineRegisterInfo &MRI = MF.getRegInfo();
+  unsigned Opcode = MI.getOpcode();
+  DebugLoc DL = MI.getDebugLoc();
+  auto It = MachineBasicBlock::iterator(MI);
+  auto reg = [&](unsigned I) { return MI.getOperand(I).getReg(); };
+  auto widthOf = [&](Register R) -> unsigned {
+    LLT Ty = MRI.getType(R);
+    if (!Ty.isValid())
+      return 64;
+    return Ty.isPointer() ? 64 : Ty.getSizeInBits();
+  };
+  // Eligibility pre-check: no partial emission on failure.
+  for (const MachineOperand &MO : MI.operands())
+    if (MO.isReg() && MO.getReg().isVirtual() && widthOf(MO.getReg()) > 64 &&
+        Opcode != TargetOpcode::G_MERGE_VALUES &&
+        Opcode != TargetOpcode::G_UNMERGE_VALUES)
+      return false;
+
+  Emitter E(MF, SlotFI, MBB, It);
+  auto ensure = [&](Register R) {
+    E.slotFor(R);
+    if (!MRI.getRegClassOrNull(R))
+      MRI.setRegClass(R, &DAGGER::GPR64RegClass);
+  };
+  auto tmp = [&]() {
+    Register R = MRI.createVirtualRegister(&DAGGER::GPR64RegClass);
+    MRI.setType(R, LLT::scalar(64));
+    ensure(R);
+    return R;
+  };
+  using namespace daggeralloc;
+  auto vop = [&](int64_t Kind, int64_t Aux, int64_t Imm, Register Dst,
+                 ArrayRef<Register> Srcs,
+                 const MachineOperand *Extra = nullptr) {
+    MachineInstrBuilder MIB = BuildMI(
+        MBB, It, DL, MF.getSubtarget().getInstrInfo()->get(DAGGER::VOP));
+    MIB.addImm(Kind).addImm(Aux).addImm(Imm);
+    if (vopHasDst(Kind)) {
+      ensure(Dst);
+      MIB.addDef(Dst);
+    }
+    for (Register S : Srcs) {
+      ensure(S);
+      MIB.addUse(S);
+    }
+    if (Extra)
+      MIB.add(*Extra);
+  };
+  auto vRi = [&](unsigned Op48, Register Dst, Register Src, int64_t Imm) {
+    vop(VK_RIOP, int64_t(Op48) | VFlagChainable, Imm, Dst, {Src});
+  };
+  // Canonical-form helpers as virtual nodes; return the resulting value.
+  std::function<Register(Register, unsigned, bool)> norm =
+      [&](Register Src, unsigned Width, bool Sign) -> Register {
+    if (Width >= 64)
+      return Src;
+    Register T1 = tmp();
+    vRi(DAGGER::SLLI48, T1, Src, 64 - Width);
+    Register T2 = tmp();
+    vRi(Sign ? DAGGER::SRAI48 : DAGGER::SRLI48, T2, T1, 64 - Width);
+    return T2;
+  };
+  auto sextCanon = [&](Register Src, unsigned Width) -> Register {
+    if (Width >= 64)
+      return Src;
+    if (Width == 1) {
+      Register T = tmp();
+      vRi(DAGGER::ANDI48, T, Src, 1);
+      return T;
+    }
+    return norm(Src, Width, true);
+  };
+  auto maskCanon = [&](Register Src, unsigned Width) {
+    return norm(Src, Width, false);
+  };
+  // Emit op into a fresh tmp, then canonicalize into Dst if needed.
+  auto finish = [&](Register Dst, Register Val, unsigned Width) {
+    Register V = sextCanon(Val, Width);
+    if (V != Dst)
+      vop(VK_COPY, 0, 0, Dst, {V});
+  };
+
+  switch (Opcode) {
+  case TargetOpcode::COPY:
+  case TargetOpcode::G_FREEZE:
+  case TargetOpcode::G_ASSERT_SEXT:
+  case TargetOpcode::G_ASSERT_ZEXT:
+  case TargetOpcode::G_ASSERT_ALIGN:
+  case TargetOpcode::G_PTRTOINT:
+  case TargetOpcode::G_INTTOPTR: {
+    if (!reg(0).isVirtual())
+      return false;
+    if (reg(1).isVirtual())
+      vop(VK_COPY, 0, 0, reg(0), {reg(1)});
+    else if (reg(1) == DAGGER::SP || reg(1) == DAGGER::LR)
+      vop(VK_RDSPEC, reg(1) == DAGGER::SP ? SrcSp : SrcLr, 0, reg(0), {});
+    else
+      return false;
+    return true;
+  }
+  case TargetOpcode::G_IMPLICIT_DEF:
+    vop(VK_LI, 0, 0, reg(0), {});
+    return true;
+  case TargetOpcode::G_CONSTANT: {
+    int64_t Val = MI.getOperand(1).getCImm()->getSExtValue();
+    if (widthOf(reg(0)) == 1)
+      Val &= 1;
+    vop(VK_LI, 0, Val, reg(0), {});
+    return true;
+  }
+  case TargetOpcode::G_FCONSTANT: {
+    APInt Bits = MI.getOperand(1).getFPImm()->getValueAPF().bitcastToAPInt();
+    vop(VK_LI, 0, Bits.getSExtValue(), reg(0), {});
+    return true;
+  }
+  case TargetOpcode::G_GLOBAL_VALUE:
+  case TargetOpcode::G_JUMP_TABLE:
+  case TargetOpcode::G_CONSTANT_POOL:
+  case TargetOpcode::G_BLOCK_ADDR: {
+    if (Opcode == TargetOpcode::G_GLOBAL_VALUE &&
+        MI.getOperand(1).getGlobal()->isThreadLocal())
+      return false; // template path rejects loudly
+    vop(VK_LIADDR, 0, 0, reg(0), {}, &MI.getOperand(1));
+    return true;
+  }
+  case TargetOpcode::G_FRAME_INDEX: {
+    MachineOperand FI = MI.getOperand(1);
+    vop(VK_FRAMEADDR, 0, 0, reg(0), {}, &FI);
+    return true;
+  }
+  case TargetOpcode::G_ADD:
+  case TargetOpcode::G_SUB:
+  case TargetOpcode::G_MUL:
+  case TargetOpcode::G_AND:
+  case TargetOpcode::G_OR:
+  case TargetOpcode::G_XOR:
+  case TargetOpcode::G_SHL:
+  case TargetOpcode::G_LSHR:
+  case TargetOpcode::G_ASHR:
+  case TargetOpcode::G_SDIV:
+  case TargetOpcode::G_UDIV:
+  case TargetOpcode::G_SREM:
+  case TargetOpcode::G_UREM:
+  case TargetOpcode::G_SMULH:
+  case TargetOpcode::G_UMULH:
+  case TargetOpcode::G_PTR_ADD: {
+    unsigned RR48 = 0;
+    bool MaskLhs = false, MaskRhs = false, VarLat = false;
+    switch (Opcode) {
+    case TargetOpcode::G_ADD:
+    case TargetOpcode::G_PTR_ADD: RR48 = DAGGER::ADD48; break;
+    case TargetOpcode::G_SUB: RR48 = DAGGER::SUB48; break;
+    case TargetOpcode::G_MUL: RR48 = DAGGER::MUL; break;
+    case TargetOpcode::G_AND: RR48 = DAGGER::AND48; break;
+    case TargetOpcode::G_OR: RR48 = DAGGER::OR48; break;
+    case TargetOpcode::G_XOR: RR48 = DAGGER::XOR48; break;
+    case TargetOpcode::G_SHL: RR48 = DAGGER::SLL48; break;
+    case TargetOpcode::G_LSHR: RR48 = DAGGER::SRL48; MaskLhs = true; break;
+    case TargetOpcode::G_ASHR: RR48 = DAGGER::SRA48; break;
+    case TargetOpcode::G_SDIV: RR48 = DAGGER::DIV; VarLat = true; break;
+    case TargetOpcode::G_UDIV:
+      RR48 = DAGGER::DIVU; MaskLhs = MaskRhs = true; VarLat = true; break;
+    case TargetOpcode::G_SREM: RR48 = DAGGER::REM; VarLat = true; break;
+    case TargetOpcode::G_UREM:
+      RR48 = DAGGER::REMU; MaskLhs = MaskRhs = true; VarLat = true; break;
+    case TargetOpcode::G_SMULH: RR48 = DAGGER::MULH; break;
+    case TargetOpcode::G_UMULH:
+      RR48 = DAGGER::MULHU; MaskLhs = MaskRhs = true; break;
+    }
+    unsigned Width = widthOf(reg(0));
+    bool NarrowMulH = (Opcode == TargetOpcode::G_SMULH ||
+                       Opcode == TargetOpcode::G_UMULH) &&
+                      Width < 64;
+    Register A = MaskLhs ? maskCanon(reg(1), Width) : reg(1);
+    Register B = MaskRhs ? maskCanon(reg(2), Width) : reg(2);
+    Register T = tmp();
+    vop(VK_BINOP,
+        int64_t(NarrowMulH ? DAGGER::MUL : RR48) | VFlagChainable |
+            (VarLat ? VFlagVarLatency : 0),
+        0, T, {A, B});
+    if (NarrowMulH) {
+      Register T2 = tmp();
+      vRi(Opcode == TargetOpcode::G_SMULH ? DAGGER::SRAI48 : DAGGER::SRLI48,
+          T2, T, Width);
+      T = T2;
+    }
+    finish(reg(0), T, Width);
+    return true;
+  }
+  case TargetOpcode::G_ICMP: {
+    auto Pred =
+        static_cast<CmpInst::Predicate>(MI.getOperand(1).getPredicate());
+    unsigned Width = widthOf(reg(2));
+    bool Unsigned = CmpInst::isUnsigned(Pred);
+    Register A = Unsigned ? maskCanon(reg(2), Width) : reg(2);
+    Register B = Unsigned ? maskCanon(reg(3), Width) : reg(3);
+    unsigned CmpOp = Unsigned ? DAGGER::SLTU48 : DAGGER::SLT48;
+    auto bin = [&](unsigned Op, Register X, Register Y) {
+      Register T = tmp();
+      vop(VK_BINOP, int64_t(Op) | VFlagChainable, 0, T, {X, Y});
+      return T;
+    };
+    Register R;
+    switch (Pred) {
+    case CmpInst::ICMP_EQ: {
+      Register T = bin(DAGGER::SUB48, A, B);
+      R = tmp();
+      vRi(DAGGER::SLTIU48, R, T, 1);
+      break;
+    }
+    case CmpInst::ICMP_NE: {
+      Register T = bin(DAGGER::SUB48, A, B);
+      Register Z = tmp();
+      vop(VK_LI, 0, 0, Z, {});
+      R = bin(DAGGER::SLTU48, Z, T);
+      break;
+    }
+    case CmpInst::ICMP_SLT:
+    case CmpInst::ICMP_ULT: R = bin(CmpOp, A, B); break;
+    case CmpInst::ICMP_SGT:
+    case CmpInst::ICMP_UGT: R = bin(CmpOp, B, A); break;
+    case CmpInst::ICMP_SGE:
+    case CmpInst::ICMP_UGE: {
+      Register T = bin(CmpOp, A, B);
+      R = tmp();
+      vRi(DAGGER::XORI48, R, T, 1);
+      break;
+    }
+    case CmpInst::ICMP_SLE:
+    case CmpInst::ICMP_ULE: {
+      Register T = bin(CmpOp, B, A);
+      R = tmp();
+      vRi(DAGGER::XORI48, R, T, 1);
+      break;
+    }
+    default:
+      return false;
+    }
+    vop(VK_COPY, 0, 0, reg(0), {R});
+    return true;
+  }
+  case TargetOpcode::G_SELECT:
+    vop(VK_SEL, VFlagChainable, 0, reg(0), {reg(1), reg(2), reg(3)});
+    return true;
+  case TargetOpcode::G_FADD:
+  case TargetOpcode::G_FSUB:
+  case TargetOpcode::G_FMUL:
+  case TargetOpcode::G_FDIV:
+  case TargetOpcode::G_FMINNUM:
+  case TargetOpcode::G_FMAXNUM: {
+    unsigned FPOp = 0;
+    bool VarLat = false;
+    switch (Opcode) {
+    case TargetOpcode::G_FADD: FPOp = DAGGER::FADD; break;
+    case TargetOpcode::G_FSUB: FPOp = DAGGER::FSUB; break;
+    case TargetOpcode::G_FMUL: FPOp = DAGGER::FMUL; break;
+    case TargetOpcode::G_FDIV: FPOp = DAGGER::FDIV; VarLat = true; break;
+    case TargetOpcode::G_FMINNUM: FPOp = DAGGER::FMIN; break;
+    case TargetOpcode::G_FMAXNUM: FPOp = DAGGER::FMAX; break;
+    }
+    bool IsF32 = widthOf(reg(0)) == 32;
+    auto widen = [&](Register S) {
+      if (!IsF32)
+        return S;
+      Register T = tmp();
+      vop(VK_FP_UNOP, int64_t(DAGGER::FCVT_D_S) | VFlagChainable, 0, T, {S});
+      return T;
+    };
+    Register T = tmp();
+    vop(VK_FP_BINOP,
+        int64_t(FPOp) | VFlagChainable | (VarLat ? VFlagVarLatency : 0), 0, T,
+        {widen(reg(1)), widen(reg(2))});
+    if (IsF32) {
+      Register T2 = tmp();
+      vop(VK_FP_UNOP, int64_t(DAGGER::FCVT_S_D) | VFlagChainable, 0, T2, {T});
+      finish(reg(0), T2, 32);
+    } else {
+      vop(VK_COPY, 0, 0, reg(0), {T});
+    }
+    return true;
+  }
+  case TargetOpcode::G_FSQRT: {
+    bool IsF32 = widthOf(reg(0)) == 32;
+    Register A = reg(1);
+    if (IsF32) {
+      Register T = tmp();
+      vop(VK_FP_UNOP, int64_t(DAGGER::FCVT_D_S) | VFlagChainable, 0, T, {A});
+      A = T;
+    }
+    Register T = tmp();
+    vop(VK_FP_UNOP,
+        int64_t(DAGGER::FSQRT) | VFlagChainable | VFlagVarLatency, 0, T, {A});
+    if (IsF32) {
+      Register T2 = tmp();
+      vop(VK_FP_UNOP, int64_t(DAGGER::FCVT_S_D) | VFlagChainable, 0, T2, {T});
+      finish(reg(0), T2, 32);
+    } else {
+      vop(VK_COPY, 0, 0, reg(0), {T});
+    }
+    return true;
+  }
+  case TargetOpcode::G_FMA:
+  case TargetOpcode::G_FMAD: {
+    bool IsF32 = widthOf(reg(0)) == 32;
+    auto widen = [&](Register S) {
+      if (!IsF32)
+        return S;
+      Register T = tmp();
+      vop(VK_FP_UNOP, int64_t(DAGGER::FCVT_D_S) | VFlagChainable, 0, T, {S});
+      return T;
+    };
+    Register T = tmp();
+    vop(VK_FMA, VFlagChainable, 0, T,
+        {widen(reg(1)), widen(reg(2)), widen(reg(3))});
+    if (IsF32) {
+      Register T2 = tmp();
+      vop(VK_FP_UNOP, int64_t(DAGGER::FCVT_S_D) | VFlagChainable, 0, T2, {T});
+      finish(reg(0), T2, 32);
+    } else {
+      vop(VK_COPY, 0, 0, reg(0), {T});
+    }
+    return true;
+  }
+  case TargetOpcode::G_FCMP: {
+    auto Pred =
+        static_cast<CmpInst::Predicate>(MI.getOperand(1).getPredicate());
+    bool IsF32 = widthOf(reg(2)) == 32;
+    auto widen = [&](Register S) {
+      if (!IsF32)
+        return S;
+      Register T = tmp();
+      vop(VK_FP_UNOP, int64_t(DAGGER::FCVT_D_S) | VFlagChainable, 0, T, {S});
+      return T;
+    };
+    Register A = widen(reg(2)), B = widen(reg(3));
+    struct Term { unsigned Op; Register X, Y; bool And; };
+    SmallVector<Term, 3> Terms;
+    bool InitOne = false, FinalXor = false;
+    auto uno = [&]() {
+      Terms.push_back({DAGGER::FEQ, A, A, true});
+      Terms.push_back({DAGGER::FEQ, B, B, true});
+    };
+    switch (Pred) {
+    case CmpInst::FCMP_FALSE: break;
+    case CmpInst::FCMP_TRUE: InitOne = true; break;
+    case CmpInst::FCMP_OEQ: Terms.push_back({DAGGER::FEQ, A, B, false}); break;
+    case CmpInst::FCMP_OLT: Terms.push_back({DAGGER::FLT, A, B, false}); break;
+    case CmpInst::FCMP_OLE: Terms.push_back({DAGGER::FLE, A, B, false}); break;
+    case CmpInst::FCMP_OGT: Terms.push_back({DAGGER::FLT, B, A, false}); break;
+    case CmpInst::FCMP_OGE: Terms.push_back({DAGGER::FLE, B, A, false}); break;
+    case CmpInst::FCMP_ONE:
+      Terms.push_back({DAGGER::FLT, A, B, false});
+      Terms.push_back({DAGGER::FLT, B, A, false});
+      break;
+    case CmpInst::FCMP_ORD: InitOne = true; uno(); break;
+    case CmpInst::FCMP_UNO: InitOne = true; uno(); FinalXor = true; break;
+    case CmpInst::FCMP_UEQ:
+    case CmpInst::FCMP_ULT:
+    case CmpInst::FCMP_ULE:
+    case CmpInst::FCMP_UGT:
+    case CmpInst::FCMP_UGE:
+    case CmpInst::FCMP_UNE: break;
+    default: return false;
+    }
+    auto accumulate = [&](bool Init, ArrayRef<Term> Ts) {
+      Register Acc = tmp();
+      vop(VK_LI, 0, Init ? 1 : 0, Acc, {});
+      for (const Term &T : Ts) {
+        Register C = tmp();
+        vop(VK_FP_BINOP, int64_t(T.Op) | VFlagChainable, 0, C, {T.X, T.Y});
+        Register N = tmp();
+        vop(VK_BINOP,
+            int64_t(T.And ? DAGGER::AND48 : DAGGER::OR48) | VFlagChainable, 0,
+            N, {Acc, C});
+        Acc = N;
+      }
+      return Acc;
+    };
+    Register R;
+    if (Pred == CmpInst::FCMP_UEQ || Pred == CmpInst::FCMP_ULT ||
+        Pred == CmpInst::FCMP_ULE || Pred == CmpInst::FCMP_UGT ||
+        Pred == CmpInst::FCMP_UGE || Pred == CmpInst::FCMP_UNE) {
+      if (Pred == CmpInst::FCMP_UNE) {
+        R = accumulate(false, {{DAGGER::FEQ, A, B, false}});
+        FinalXor = true;
+      } else {
+        SmallVector<Term, 2> UnoTerms;
+        UnoTerms.push_back({DAGGER::FEQ, A, A, true});
+        UnoTerms.push_back({DAGGER::FEQ, B, B, true});
+        Register Acc = accumulate(true, UnoTerms);
+        Register Flip = tmp();
+        vRi(DAGGER::XORI48, Flip, Acc, 1);
+        unsigned Op = Pred == CmpInst::FCMP_UEQ   ? DAGGER::FEQ
+                      : Pred == CmpInst::FCMP_ULT ? DAGGER::FLT
+                      : Pred == CmpInst::FCMP_ULE ? DAGGER::FLE
+                      : Pred == CmpInst::FCMP_UGT ? DAGGER::FLT
+                                                  : DAGGER::FLE;
+        bool Swap = Pred == CmpInst::FCMP_UGT || Pred == CmpInst::FCMP_UGE;
+        Register C = tmp();
+        vop(VK_FP_BINOP, int64_t(Op) | VFlagChainable, 0, C,
+            {Swap ? B : A, Swap ? A : B});
+        R = tmp();
+        vop(VK_BINOP, int64_t(DAGGER::OR48) | VFlagChainable, 0, R,
+            {Flip, C});
+      }
+    } else {
+      R = accumulate(InitOne, Terms);
+    }
+    if (FinalXor) {
+      Register T = tmp();
+      vRi(DAGGER::XORI48, T, R, 1);
+      R = T;
+    }
+    vop(VK_COPY, 0, 0, reg(0), {R});
+    return true;
+  }
+  case TargetOpcode::G_FPEXT:
+    vop(VK_FP_UNOP, int64_t(DAGGER::FCVT_D_S) | VFlagChainable, 0, reg(0),
+        {reg(1)});
+    return true;
+  case TargetOpcode::G_FPTRUNC: {
+    Register T = tmp();
+    vop(VK_FP_UNOP, int64_t(DAGGER::FCVT_S_D) | VFlagChainable, 0, T,
+        {reg(1)});
+    finish(reg(0), T, 32);
+    return true;
+  }
+  case TargetOpcode::G_FPTOSI:
+  case TargetOpcode::G_FPTOUI: {
+    Register A = reg(1);
+    if (widthOf(A) == 32) {
+      Register T = tmp();
+      vop(VK_FP_UNOP, int64_t(DAGGER::FCVT_D_S) | VFlagChainable, 0, T, {A});
+      A = T;
+    }
+    Register T = tmp();
+    vop(VK_FP_UNOP,
+        int64_t(Opcode == TargetOpcode::G_FPTOSI ? DAGGER::FCVT_W_D
+                                                 : DAGGER::FCVT_WU_D) |
+            VFlagChainable,
+        0, T, {A});
+    finish(reg(0), T, widthOf(reg(0)));
+    return true;
+  }
+  case TargetOpcode::G_SITOFP:
+  case TargetOpcode::G_UITOFP: {
+    Register A = reg(1);
+    if (Opcode == TargetOpcode::G_UITOFP && widthOf(A) < 64)
+      A = maskCanon(A, widthOf(A));
+    Register T = tmp();
+    vop(VK_FP_UNOP,
+        int64_t(Opcode == TargetOpcode::G_SITOFP ? DAGGER::FCVT_D_W
+                                                 : DAGGER::FCVT_D_WU) |
+            VFlagChainable,
+        0, T, {A});
+    if (widthOf(reg(0)) == 32) {
+      Register T2 = tmp();
+      vop(VK_FP_UNOP, int64_t(DAGGER::FCVT_S_D) | VFlagChainable, 0, T2, {T});
+      finish(reg(0), T2, 32);
+    } else {
+      vop(VK_COPY, 0, 0, reg(0), {T});
+    }
+    return true;
+  }
+  case TargetOpcode::G_SEXT:
+  case TargetOpcode::G_ZEXT:
+  case TargetOpcode::G_ANYEXT:
+  case TargetOpcode::G_TRUNC:
+  case TargetOpcode::G_SEXT_INREG:
+  case TargetOpcode::G_BITCAST: {
+    unsigned DstW = widthOf(reg(0)), SrcW = widthOf(reg(1));
+    Register V = reg(1);
+    if (Opcode == TargetOpcode::G_SEXT)
+      V = norm(V, SrcW, true);
+    else if (Opcode == TargetOpcode::G_ZEXT)
+      V = maskCanon(V, SrcW);
+    else if (Opcode == TargetOpcode::G_TRUNC)
+      V = sextCanon(V, DstW);
+    else if (Opcode == TargetOpcode::G_SEXT_INREG)
+      V = norm(V, unsigned(MI.getOperand(2).getImm()), true);
+    else if (Opcode == TargetOpcode::G_ANYEXT)
+      V = sextCanon(V, DstW);
+    else if (DstW < 64)
+      V = sextCanon(V, DstW);
+    vop(VK_COPY, 0, 0, reg(0), {V});
+    return true;
+  }
+  case TargetOpcode::G_MERGE_VALUES:
+  case TargetOpcode::G_UNMERGE_VALUES: {
+    bool Merge = Opcode == TargetOpcode::G_MERGE_VALUES;
+    unsigned NumParts = MI.getNumOperands() - 1;
+    Register Wide = Merge ? reg(0) : reg(MI.getNumOperands() - 1);
+    unsigned PartW = widthOf(Merge ? reg(1) : reg(0));
+    if (PartW == 0 || PartW > 64 || NumParts * PartW > 64)
+      return false; // s128 stays a skeleton barrier in 4a
+    if (Merge) {
+      Register Acc = tmp();
+      vop(VK_LI, 0, 0, Acc, {});
+      for (unsigned I = 0; I < NumParts; ++I) {
+        Register Part = maskCanon(reg(1 + I), PartW);
+        if (I != 0) {
+          Register Sh = tmp();
+          vRi(DAGGER::SLLI48, Sh, Part, I * PartW);
+          Part = Sh;
+        }
+        Register N = tmp();
+        vop(VK_BINOP, int64_t(DAGGER::OR48) | VFlagChainable, 0, N,
+            {Acc, Part});
+        Acc = N;
+      }
+      vop(VK_COPY, 0, 0, Wide, {Acc});
+    } else {
+      for (unsigned I = 0; I < NumParts; ++I) {
+        Register V = Wide;
+        if (I != 0) {
+          Register Sh = tmp();
+          vRi(DAGGER::SRLI48, Sh, V, I * PartW);
+          V = Sh;
+        }
+        Register C = sextCanon(V, PartW);
+        vop(VK_COPY, 0, 0, reg(I), {C});
+      }
+    }
+    return true;
+  }
+  case TargetOpcode::G_LOAD:
+  case TargetOpcode::G_SEXTLOAD:
+  case TargetOpcode::G_ZEXTLOAD: {
+    if (MI.memoperands_empty())
+      return false;
+    const MachineMemOperand &MMO = **MI.memoperands_begin();
+    if (MMO.isAtomic())
+      return false;
+    unsigned Bytes = MMO.getSize().getValue();
+    if (Bytes > 8)
+      return false;
+    int Kind = Opcode == TargetOpcode::G_SEXTLOAD ? 0 : Bytes < 8 ? 1 : 0;
+    Register T = tmp();
+    vop(VK_LOAD,
+        int64_t(Bytes) | (int64_t(Kind) << 8) |
+            (int64_t(DescOrdinal[&MI]) << 16),
+        0, T, {reg(1)});
+    if (Opcode != TargetOpcode::G_SEXTLOAD && widthOf(reg(0)) < 64)
+      finish(reg(0), T, widthOf(reg(0)));
+    else
+      vop(VK_COPY, 0, 0, reg(0), {T});
+    return true;
+  }
+  case TargetOpcode::G_STORE: {
+    if (MI.memoperands_empty())
+      return false;
+    const MachineMemOperand &MMO = **MI.memoperands_begin();
+    if (MMO.isAtomic())
+      return false;
+    unsigned Bytes = MMO.getSize().getValue();
+    if (Bytes > 8)
+      return false;
+    // G_STORE operands: value, address.
+    vop(VK_STORE, int64_t(Bytes) | (int64_t(DescOrdinal[&MI]) << 16), 0,
+        Register(), {reg(1), reg(0)});
+    return true;
+  }
+  case TargetOpcode::G_PREFETCH:
+    return true; // hint dropped, no segment split
+  default:
+    return false;
+  }
 }

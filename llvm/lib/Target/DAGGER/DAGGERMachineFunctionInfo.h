@@ -11,6 +11,7 @@
 
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/Register.h"
+#include "llvm/ADT/DenseMap.h"
 
 namespace llvm {
 
@@ -30,7 +31,17 @@ class DAGGERMachineFunctionInfo : public MachineFunctionInfo {
   int DummyFI = -1;      // fixed object at SP_entry; triggers PEI expansion
                          // of outgoing/incoming/va_start pseudos
 
+  // Phase 4: vreg -> home frame slot, recorded by the selector for every
+  // virtual value so the allocator can memory-home live-ins/live-outs and
+  // fallback values (block-entry state is skeleton state in stage 4a).
+  DenseMap<Register, int> SlotFI;
+
 public:
+  void setSlotFI(Register R, int FI) { SlotFI[R] = FI; }
+  int getSlotFI(Register R) const {
+    auto It = SlotFI.find(R);
+    return It == SlotFI.end() ? -1 : It->second;
+  }
   DAGGERMachineFunctionInfo(const Function &F,
                             const TargetSubtargetInfo *STI) {}
 

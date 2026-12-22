@@ -128,3 +128,37 @@ def RET : DAGGERPseudo<(outs), (ins), "ret_pseudo"> {
   let isBranch = 1;
   let isIndirectBranch = 1;
 }
+
+// --- Phase 4 virtual MI (selector -> allocator pass, ruling D1) ---
+// VOP carries operation + virtual operands + constraints only: no
+// distance, delta, encoding width, or hand number. Operand layout is
+// documented in DAGGERAlloc.h. hasSideEffects keeps dead-def elimination
+// from dropping values the allocator still has to place or home.
+def VOP : DAGGERPseudo<(outs), (ins variable_ops), "vop"> {
+  let mayLoad = 1;
+  let mayStore = 1;
+}
+
+// Fiber-safe frame pseudos for allocator emission: unlike LOAD_SLOT /
+// STORE_SLOT (skeleton templates, cursor pinned to fiber 0), these never
+// write a fiber register, so allocated chain values survive them.
+// LOAD_SLOT2: fi, addend, cursor fiber (absolute placement for the
+// address computation); result in the load-result window.
+// STORE_SLOT2: fi, addend, packed source, source fiber; the data phase
+// is emitted before the frame-address computation so a fib source still
+// names the chain value when read.
+// ADDR_SLOT_DST: fi, addend, absolute fiber, packed destination field.
+def LOAD_SLOT2 : DAGGERPseudo<(outs),
+    (ins i64imm:$fi, i64imm:$addend, i64imm:$abs, variable_ops),
+    "load_slot2"> {
+  let mayLoad = 1;
+}
+def STORE_SLOT2 : DAGGERPseudo<(outs),
+    (ins i64imm:$fi, i64imm:$addend, i64imm:$src, i64imm:$abs,
+         variable_ops),
+    "store_slot2"> {
+  let mayStore = 1;
+}
+def ADDR_SLOT_DST : DAGGERPseudo<(outs),
+    (ins i64imm:$fi, i64imm:$addend, i64imm:$abs, i64imm:$dst),
+    "addr_slot_dst">;
