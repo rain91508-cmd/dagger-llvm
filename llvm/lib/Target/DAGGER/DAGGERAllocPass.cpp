@@ -85,6 +85,8 @@
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Metadata.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
@@ -503,6 +505,14 @@ struct GapRegion {
   bool MayStore = false;     // unknown-address store descriptor(s)
   bool Call = false;
   bool Fallback = false;     // fallback-block expansion region
+  // Section 6.3 attack 4 gap refinement: a va_start-only gap writes
+  // only frame save area / the va_list alloca; a single direct call
+  // gap carries its callee for summary-based clobber queries. Any
+  // other may-store template keeps the conservative reading.
+  bool VaStart = false;
+  bool OtherMayStore = false;
+  int CallCount = 0;
+  const Function *Callee = nullptr;
 };
 
 int latencyOf(const Node &N) {
@@ -5604,6 +5614,7 @@ void Allocator::analyzeContract(
       else if (Op == DAGGER::STOP16 || Op == DAGGER::STOPX) {
         G.StoreCount++;
         G.MayStore = true; // unknown-address template store, class 0
+        G.OtherMayStore = true;
       } else if (Op == DAGGER::STORE_SLOT ||
                  Op == DAGGER::STORE_OUTGOING)
         G.StoreCount++; // frame-private
@@ -5618,11 +5629,20 @@ void Allocator::analyzeContract(
       } else if (Op == DAGGER::VA_START) {
         G.StoreCount++;
         G.MayStore = true;
+        G.VaStart = true;
       } else if (Op == DAGGER::CALL || Op == DAGGER::CALLX ||
                  Op == DAGGER::CALLR48) {
         G.UnknownCount = true;
         G.MayStore = true;
         G.Call = true;
+        G.CallCount++;
+        const MachineOperand *CalleeOp = nullptr;
+        if (Op == DAGGER::CALLX && MI->getNumOperands() > 2)
+          CalleeOp = &MI->getOperand(2);
+        else if (Op == DAGGER::CALL && MI->getNumOperands() > 0)
+          CalleeOp = &MI->getOperand(0);
+        if (CalleeOp && CalleeOp->isGlobal())
+          G.Callee = dyn_cast<Function>(CalleeOp->getGlobal());
       } else if (Op == DAGGER::PAD) {
         int Hand = int(MI->getOperand(0).getImm());
         int Count = int(MI->getOperand(1).getImm());
@@ -5633,6 +5653,7 @@ void Allocator::analyzeContract(
       } else if (MI->mayStore()) {
         G.UnknownCount = true;
         G.MayStore = true;
+        G.OtherMayStore = true;
       } else if (MI->mayLoad()) {
         G.UnknownCount = true;
       }
@@ -5650,6 +5671,7 @@ void Allocator::analyzeContract(
       G.Pos = 0;
       G.UnknownCount = true;
       G.MayStore = true;
+      G.OtherMayStore = true;
       G.Fallback = true;
       Gaps.push_back(G);
     }
@@ -6143,6 +6165,279 @@ void Allocator::analyzeContract(
     }
   }
 
+
+  // Interprocedural memory-effect summaries (section 6.3 attack 4):
+  // per defined function, which argument indices / globals it may
+  // write, or whether it may write through an unknown pointer.
+  // Declared callees use memory-effect attributes, then the C
+  // library name semantics for the memory/string functions the
+  // runtime provides. Anything else is an unknown write. A gap
+  // clobbers a load only when its summary can reach the load's
+  // object; a va_start-only gap writes frame save area only.
+  struct CalleeSummary {
+    bool WritesUnknown = false;
+    std::set<int> WrittenArgs;
+    std::set<const GlobalValue *> WrittenGlobals;
+    bool noWrites() const {
+      return !WritesUnknown && WrittenArgs.empty() &&
+             WrittenGlobals.empty();
+    }
+  };
+  std::map<const Function *, CalleeSummary> Summaries;
+  auto irPtrProv = [](const llvm::Value *V, int &Arg,
+                      const GlobalValue *&GV) -> int {
+    // 0 unknown, 1 argument, 2 global, 3 alloca (frame-private)
+    Arg = -1;
+    GV = nullptr;
+    V = V->stripPointerCasts();
+    while (auto *GEP = dyn_cast<GetElementPtrInst>(V))
+      V = GEP->getPointerOperand()->stripPointerCasts();
+    if (auto *A = dyn_cast<Argument>(V)) {
+      Arg = int(A->getArgNo());
+      return 1;
+    }
+    if (auto *G = dyn_cast<GlobalValue>(V)) {
+      GV = G;
+      return 2;
+    }
+    if (isa<AllocaInst>(V))
+      return 3;
+    return 0;
+  };
+  std::function<CalleeSummary(const Function *)> declaredSummary =
+      [&](const Function *F) {
+        CalleeSummary S;
+        // ABI v1: aggregate return over 16 bytes writes through a
+        // hidden sret pointer (argument 0), invisible in the IR body.
+        if (F->getReturnType()->isAggregateType() &&
+            F->getParent()->getDataLayout().getTypeAllocSize(
+                F->getReturnType()) > 16) {
+          S.WrittenArgs.insert(0);
+          return S;
+        }
+        if (F->onlyReadsMemory())
+          return S;
+        StringRef Name = F->getName();
+        if (Name == "memcpy" || Name == "memmove" ||
+            Name == "memset") {
+          if (F->arg_size() >= 1 && F->getArg(0)->getType()->isPointerTy())
+            S.WrittenArgs.insert(0);
+          else
+            S.WritesUnknown = true;
+          return S;
+        }
+        if (Name == "memcmp" || Name == "strlen" ||
+            Name == "strcmp" || Name == "strncmp")
+          return S;
+        S.WritesUnknown = true;
+        return S;
+      };
+  if (ContractOn) {
+    const Module *Mod = MF.getFunction().getParent();
+    for (const Function &F : *Mod)
+      if (!F.isDeclaration()) {
+        CalleeSummary S;
+        if (F.getReturnType()->isAggregateType() &&
+            Mod->getDataLayout().getTypeAllocSize(F.getReturnType()) >
+                16)
+          S.WrittenArgs.insert(0); // hidden sret pointer
+        Summaries[&F] = S;
+      }
+    auto addWrite = [&](CalleeSummary &S, const llvm::Value *Ptr) {
+      int Arg;
+      const GlobalValue *GV;
+      switch (irPtrProv(Ptr, Arg, GV)) {
+      case 1: S.WrittenArgs.insert(Arg); break;
+      case 2: S.WrittenGlobals.insert(GV); break;
+      case 3: break;
+      default: S.WritesUnknown = true; break;
+      }
+    };
+    bool Changed = true;
+    while (Changed) {
+      Changed = false;
+      for (const Function &F : *Mod) {
+        if (F.isDeclaration())
+          continue;
+        CalleeSummary &S = Summaries[&F];
+        auto grow = [&](const CalleeSummary &Add) {
+          if (Add.WritesUnknown && !S.WritesUnknown) {
+            S.WritesUnknown = true;
+            Changed = true;
+          }
+          for (int A : Add.WrittenArgs)
+            if (S.WrittenArgs.insert(A).second)
+              Changed = true;
+          for (auto *G : Add.WrittenGlobals)
+            if (S.WrittenGlobals.insert(G).second)
+              Changed = true;
+        };
+        for (const BasicBlock &BB : F)
+          for (const Instruction &I : BB) {
+            if (auto *SI = dyn_cast<StoreInst>(&I)) {
+              CalleeSummary Add;
+              addWrite(Add, SI->getPointerOperand());
+              grow(Add);
+            } else if (auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
+              CalleeSummary Add;
+              addWrite(Add, RMW->getPointerOperand());
+              grow(Add);
+            } else if (auto *CX = dyn_cast<AtomicCmpXchgInst>(&I)) {
+              CalleeSummary Add;
+              addWrite(Add, CX->getPointerOperand());
+              grow(Add);
+            } else if (auto *CB = dyn_cast<CallBase>(&I)) {
+              if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
+                switch (II->getIntrinsicID()) {
+                case Intrinsic::memcpy:
+                case Intrinsic::memmove:
+                case Intrinsic::memset: {
+                  CalleeSummary Add;
+                  addWrite(Add, CB->getArgOperand(0));
+                  grow(Add);
+                  break;
+                }
+                case Intrinsic::lifetime_start:
+                case Intrinsic::lifetime_end:
+                case Intrinsic::vastart:
+                case Intrinsic::vaend:
+                case Intrinsic::dbg_declare:
+                case Intrinsic::dbg_value:
+                case Intrinsic::dbg_assign:
+                case Intrinsic::assume:
+                case Intrinsic::expect:
+                  break; // frame-private or no write
+                default:
+                  if (!II->onlyReadsMemory()) {
+                    CalleeSummary Add;
+                    Add.WritesUnknown = true;
+                    grow(Add);
+                  }
+                  break;
+                }
+                continue;
+              }
+              const Function *Callee = CB->getCalledFunction();
+              if (!Callee) {
+                CalleeSummary Add;
+                Add.WritesUnknown = true;
+                grow(Add);
+                continue;
+              }
+              CalleeSummary CS = Callee->isDeclaration()
+                                     ? declaredSummary(Callee)
+                                     : Summaries[Callee];
+              CalleeSummary Add;
+              Add.WritesUnknown = CS.WritesUnknown;
+              Add.WrittenGlobals = CS.WrittenGlobals;
+              for (int A : CS.WrittenArgs) {
+                if (A < int(CB->arg_size()))
+                  addWrite(Add, CB->getArgOperand(A));
+                else
+                  Add.WritesUnknown = true;
+              }
+              grow(Add);
+            }
+          }
+      }
+    }
+  }
+  auto summaryOf = [&](const Function *F) {
+    auto It = Summaries.find(F);
+    if (It != Summaries.end())
+      return It->second;
+    return declaredSummary(F);
+  };
+  // May a written argument of this call gap be the load's global?
+  // Publish provenance in the segment before the gap decides;
+  // simple signatures only (no sret/byval/aggregate arguments),
+  // anything unprovable answers yes.
+  std::function<bool(const GapRegion &, const CalleeSummary &,
+                     const MemOp &)>
+      writtenArgMayBeGlobal =
+          [&](const GapRegion &G, const CalleeSummary &S,
+              const MemOp &L) {
+            if (S.WrittenArgs.empty())
+              return false;
+            if (G.Pos != 1 || !G.Callee)
+              return true;
+            std::map<int, int> ArgSlot;
+            int Slot = 0;
+            for (const Argument &A : G.Callee->args()) {
+              if (A.hasStructRetAttr() || A.hasByValAttr())
+                return true;
+              Type *T = A.getType();
+              if (T->isAggregateType())
+                return true;
+              ArgSlot[int(A.getArgNo())] = Slot;
+              Slot += T->isIntegerTy(128) ? 2 : 1;
+            }
+            Segment &Seg = Segments[G.Seg];
+            std::map<int, Prov> PubProv;
+            std::map<int, int> PubKind;
+            for (Node &N : Seg.Nodes) {
+              int PS = -1;
+              if (N.Kind == VK_PUBLISH)
+                PS = int(N.Aux & 0xFF);
+              else if (N.Kind == VK_PUBLISH_STACK)
+                PS = 8 + int((N.Aux & 0xFFFFF) / 8);
+              if (PS < 0 || N.Srcs.empty())
+                continue;
+              int Vi = valueIdx(Seg, N.Srcs[0]);
+              std::set<Register> Visited;
+              PubProv[PS] = Vi >= 0 ? provOfValue(Seg, Vi, Visited)
+                                    : Prov();
+              int SrcVi = Vi;
+              PubKind[PS] =
+                  SrcVi >= 0 && Seg.Values[SrcVi].Producer >= 0
+                      ? Seg.Nodes[Seg.Values[SrcVi].Producer].Kind
+                      : -1;
+            }
+            for (int A : S.WrittenArgs) {
+              auto AS = ArgSlot.find(A);
+              if (AS == ArgSlot.end())
+                return true;
+              auto PP = PubProv.find(AS->second);
+              if (PP == PubProv.end())
+                return true; // not published here: unprovable
+              const Prov &P = PP->second;
+              if (P.Base == Prov::Global) {
+                if (P.GV == L.P.GV)
+                  return true;
+                continue;
+              }
+              if (P.Base == Prov::Frame)
+                continue;
+              int K = PubKind[AS->second];
+              if (K == VK_LI || K == VK_FRAMEADDR)
+                continue; // constant / frame address, not the global
+              return true; // unknown value could be the global's address
+            }
+            return false;
+          };
+  auto gapClobbers = [&](const GapRegion &G, const MemOp &L,
+                         bool Accessible) {
+    if (!G.MayStore)
+      return false;
+    if (G.OtherMayStore)
+      return Accessible;
+    if (G.CallCount == 0 && G.VaStart)
+      // va_start writes the frame save area and the va_list alloca:
+      // disjoint from globals and from restrict objects.
+      return Accessible && L.P.Base != Prov::Global && !L.P.NoAlias;
+    if (G.CallCount == 1 && !G.VaStart && G.Callee) {
+      CalleeSummary S = summaryOf(G.Callee);
+      if (S.noWrites())
+        return false;
+      if (L.P.Base == Prov::Global && !S.WritesUnknown &&
+          !S.WrittenGlobals.count(L.P.GV) &&
+          !writtenArgMayBeGlobal(G, S, L))
+        return false;
+      return Accessible;
+    }
+    return Accessible;
+  };
+
   // Mode selection per load.
   if (ContractOn) {
     for (MemOp &L : MemOps) {
@@ -6156,7 +6451,7 @@ void Allocator::analyzeContract(
       bool Accessible = accessibleProv(L.P);
       auto gapClobberPrecede = [&]() {
         for (auto &G : Gaps)
-          if (G.MayStore && gapMayPrecede(G, L) && Accessible)
+          if (gapClobbers(G, L, Accessible) && gapMayPrecede(G, L))
             return true;
         return false;
       };
@@ -6254,7 +6549,7 @@ void Allocator::analyzeContract(
         }
         if (Accessible)
           for (auto &G : Gaps) {
-            if (!G.MayStore)
+            if (!gapClobbers(G, L, Accessible))
               continue;
             Pos GP{G.Block, G.Seg, G.Pos == 0 ? -1 : INT_MAX};
             if (pathAvoiding(GP, Cands))
@@ -6437,7 +6732,7 @@ void Allocator::analyzeContract(
         if (!Ok)
           continue;
         for (auto &G : Gaps)
-          if (G.MayStore && gapMayBetween(G, P, L) && Accessible) {
+          if (gapClobbers(G, L, Accessible) && gapMayBetween(G, P, L)) {
             Ok = false;
             break;
           }
