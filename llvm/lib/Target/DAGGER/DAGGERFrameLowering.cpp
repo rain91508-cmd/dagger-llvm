@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "DAGGERFrameLowering.h"
+#include "DAGGERAlloc.h"
 #include "DAGGERInstrBuilder.h"
 #include "DAGGERMachineFunctionInfo.h"
 #include "DAGGERSubtarget.h"
@@ -84,7 +85,8 @@ void DAGGERFrameLowering::emitPrologue(MachineFunction &MF,
   if (Info->getLRSaveFI() >= 0) {
     int64_t Off = StackSize + MFI.getObjectOffset(Info->getLRSaveFI());
     emitAddImmToHand(MBB, It, DL, 3, SrcSp, Off);
-    emitStoreDesc(MBB, It, DL, 8);
+    emitStoreDesc(MBB, It, DL, 8,
+                    frameStoreClass(daggeralloc::contractEnabled()));
     emitPhase(MBB, It, DL, 14, srcHand(3, 0));
     emitPhase(MBB, It, DL, 15, SrcLr);
   }
@@ -96,7 +98,8 @@ void DAGGERFrameLowering::emitPrologue(MachineFunction &MF,
     for (int I = 0; I < 8; ++I) {
       int64_t Off = StackSize - 64 + I * 8;
       emitAddImmToHand(MBB, It, DL, 3, SrcSp, Off);
-      emitStoreDesc(MBB, It, DL, 8);
+      emitStoreDesc(MBB, It, DL, 8,
+                    frameStoreClass(daggeralloc::contractEnabled()));
       emitPhase(MBB, It, DL, 14, srcHand(3, 0));
       emitPhase(MBB, It, DL, 15, srcHand(0, I));
     }

@@ -23,8 +23,9 @@
 //   BINOP/RIOP/FP_BINOP/FP_UNOP: aux[15:0] = final-form opcode naming the
 //     operation class (RR48/RI48/FP48 form), aux[16] = variable-latency
 //     tail (consumer may not continue this fiber), aux[17] = chain-able.
-//   LOAD:  aux = bytes | kind<<8 | descriptor ordinal<<16.
-//   STORE: aux = bytes | descriptor ordinal<<16.
+//   LOAD:  aux = bytes | kind<<8 | descriptor ordinal<<16
+//          | volatile/barrier flag<<60 (stage 4c).
+//   STORE: aux = bytes | descriptor ordinal<<16 | flag<<60.
 //   RDSPEC: aux = packed special source operand (SP/LR).
 //   CAPTURE/PUBLISH: aux = mailbox slot | flags (ABI v1, ruling 36;
 //     capture reads h0.slot, publish writes h0; allocator sequences the
@@ -118,7 +119,12 @@ inline unsigned vopNumSrcs(int64_t Kind) {
 // whose layered fallback is value -> block -> function).
 bool allocEnabled();
 bool allocStatsEnabled();
-// 0 = none, 1 = corrupt one encoded distance, 2 = corrupt phase order.
+// Stage 4c memory-contract selection (guaranteed/chained/none modes,
+// alias classes, reuse). -dagger-alloc-contract=off forces unknown
+// mode / class 0 for bisection; descriptor scheduling still applies.
+bool contractEnabled();
+// 0 = none, 1 = corrupt distance, 2 = corrupt phase order,
+// 3 = corrupt a contract field (dep/class/link/reuse offset).
 // Test hook proving the checkers fire (design section 7.2).
 int allocCorruptMode();
 

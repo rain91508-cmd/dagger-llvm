@@ -141,22 +141,44 @@ inline int sizeCode(unsigned Bytes) {
   llvm_unreachable("bad descriptor size");
 }
 
-// Load descriptor: unknown mode (ruling 37), stream 0. Kind: 0 se, 1 ze,
-// 2 fp.
+// Load descriptor. Mode: 0 none, 1 unknown (ruling 37 floor),
+// 2 guaranteed (Dep = STA distance to named store), 3 chained
+// (Dep[3:0] = alias class). Kind: 0 se, 1 ze, 2 fp. The 16-bit form
+// carries dep 0 / class 0 only; anything else (or reuse) is LDOP.X.
 inline void emitLoadDesc(MachineBasicBlock &MBB,
                          MachineBasicBlock::iterator It, const DebugLoc &DL,
-                         unsigned Bytes, int Kind) {
-  emit(MBB, It, DL, DAGGER::LDOP16, {sizeCode(Bytes), /*mode unknown*/ 1,
-                                     /*stream*/ 0, Kind});
+                         unsigned Bytes, int Kind, int Mode = 1, int Dep = 0,
+                         bool Reuse = false, int Offset = 0) {
+  if (!Reuse && Dep == 0)
+    emit(MBB, It, DL, DAGGER::LDOP16,
+         {sizeCode(Bytes), Mode, /*stream*/ 0, Kind});
+  else
+    emit(MBB, It, DL, DAGGER::LDOPX,
+         {sizeCode(Bytes), Mode, /*stream*/ 0, Kind, Dep, Reuse ? 1 : 0,
+          Offset});
 }
 
-// Store descriptor: alias class 0 (ruling 37), link 0 (chain head).
+// Store descriptor: alias class + chain link (stage 4c; class 0 /
+// link 0 is the ruling 37 floor). STOP16 carries link 0..2; a larger
+// link or reuse is STOP.X.
 inline void emitStoreDesc(MachineBasicBlock &MBB,
                           MachineBasicBlock::iterator It, const DebugLoc &DL,
-                          unsigned Bytes) {
-  emit(MBB, It, DL, DAGGER::STOP16, {sizeCode(Bytes), /*link*/ 0,
-                                     /*class*/ 0});
+                          unsigned Bytes, int Class = 0, int Link = 0,
+                          bool Reuse = false, int Offset = 0) {
+  if (!Reuse && Link <= 2)
+    emit(MBB, It, DL, DAGGER::STOP16, {sizeCode(Bytes), Link, Class});
+  else
+    emit(MBB, It, DL, DAGGER::STOPX,
+         {sizeCode(Bytes), Class, Link, Reuse ? 1 : 0, Offset});
 }
+
+// Frame-private store class (stage 4c): allocator/PEI frame-slot,
+// incoming/outgoing and LR/vararg-save stores are provably disjoint
+// from every user access, so they take reserved class 15 and no
+// chained load ever walks them. Only under contract selection; the
+// -dagger-alloc=off baseline and contract-off bisection keep the
+// ruling 37 class 0 byte-for-byte.
+inline int frameStoreClass(bool ContractOn) { return ContractOn ? 15 : 0; }
 
 } // namespace daggeremit
 } // namespace llvm

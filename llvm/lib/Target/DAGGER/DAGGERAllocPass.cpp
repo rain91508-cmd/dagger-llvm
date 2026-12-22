@@ -1,4 +1,4 @@
-//===-- DAGGERAllocPass.cpp - Phase 4 stage 4b allocator -----*- C++ -*-===//
+//===-- DAGGERAllocPass.cpp - Phase 4 stage 4c allocator -----*- C++ -*-===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -6,8 +6,9 @@
 //
 //===----------------------------------------------------------------------===//
 // Single-lane CFG-wide allocation (docs/design/phase4-allocation.md
-// sections 2-4, 7.1 stage 4b; stage 4a intra-block allocation widened
-// across blocks). Input: virtual DAGGER pseudos (VOP, phis as PHI) from the
+// sections 2-5, 7.1 stage 4c; stage 4a intra-block allocation widened
+// across blocks in 4b, memory-contract selection added in 4c).
+// Input: virtual DAGGER pseudos (VOP, phis as PHI) from the
 // selector. Segments (maximal VOP runs) are separated by skeleton
 // template gaps (calls, s128/vararg/byval templates, unconditional
 // branches); phis, conditional branches, and ABI capture/publish are
@@ -31,8 +32,19 @@
 // values to hands (soft partition, ruling D4), list-schedules
 // breadth-first with per-use distance deadlines (ruling D5), relays or
 // rematerialises before reach/window expiry, and chooses destination
-// mode and encoding width last. Memory ops keep unknown-mode/class-0
-// emission (ruling 37) with descriptor/phase ordinal constraints.
+// mode and encoding width last. Stage 4c adds memory-contract
+// selection (section 5): a first schedule fixes descriptor allocation
+// order and STA/LDA counts, a backend provenance analysis (not
+// MemorySSA: the final descriptor stream includes slot/gap/PEI
+// accesses MemorySSA never sees, and STA positions are scheduling
+// facts) proves guaranteed/chained/none modes or downgrades to the
+// unknown floor (D7: proof or guard, never profile), assigns alias
+// classes and store links, selects reuse+offset chaining, and
+// equalises STA counts at joins with PAD 14; a second schedule then
+// places phases by operand readiness under per-hand ordinal order,
+// with consumers gated on contract resolution inputs. Descriptor
+// allocation order is identical in both schedules, so dep distances
+// and links computed from the first remain exact in the second.
 // Fallback is layered value -> block -> function (ruling D2);
 // -dagger-alloc=off keeps the permanent memory-home baseline.
 // Distance/ordinal checkers re-walk every emitted segment from its
@@ -52,6 +64,7 @@
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/GlobalAlias.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
@@ -77,18 +90,31 @@ static cl::opt<AllocModeKind> AllocMode(
                clEnumValN(AllocOn, "full", "alias for on in stage 4b")));
 static cl::opt<bool> AllocStats("dagger-alloc-stats", cl::init(false),
                                 cl::desc("Print DAGGER allocator statistics"));
-enum CorruptKind { CorruptNone, CorruptDistance, CorruptOrdinal };
+enum CorruptKind { CorruptNone, CorruptDistance, CorruptOrdinal,
+                   CorruptContract };
 static cl::opt<CorruptKind> AllocCorrupt(
     "dagger-alloc-corrupt", cl::init(CorruptNone),
     cl::desc("Test hook: corrupt emitted segment to prove checkers fire"),
     cl::values(clEnumValN(CorruptNone, "none", "no corruption"),
                clEnumValN(CorruptDistance, "distance", "corrupt one encoded distance"),
-               clEnumValN(CorruptOrdinal, "ordinal", "swap two phase instructions")));
+               clEnumValN(CorruptOrdinal, "ordinal", "swap two phase instructions"),
+               clEnumValN(CorruptContract, "contract",
+                          "corrupt one contract field (dep/class/link/reuse)")));
+enum ContractModeKind { ContractOff, ContractOn };
+static cl::opt<ContractModeKind> AllocContract(
+    "dagger-alloc-contract", cl::init(ContractOn),
+    cl::desc("DAGGER stage 4c memory-contract selection"),
+    cl::values(clEnumValN(ContractOff, "off",
+                          "unknown-mode/class-0 bisection"),
+               clEnumValN(ContractOn, "on", "contract selection")));
 
 namespace llvm {
 namespace daggeralloc {
 bool allocEnabled() { return AllocMode != AllocOff; }
 bool allocStatsEnabled() { return AllocStats; }
+bool contractEnabled() {
+  return AllocMode != AllocOff && AllocContract == ContractOn;
+}
 int allocCorruptMode() { return int(AllocCorrupt); }
 } // namespace daggeralloc
 } // namespace llvm
@@ -124,6 +150,17 @@ struct Stats {
   long CallLiveAcrossRemat = 0;
   long BoundaryCall = 0, BoundaryBarrier = 0, BoundaryReach = 0;
   long BoundaryPhi = 0, BoundaryOther = 0;
+  // Stage 4c contract statistics.
+  long ModeNone = 0, ModeUnknown = 0, ModeGuaranteed = 0, ModeChained = 0;
+  long StoreClass0 = 0, StoreClassN = 0, ClassesUsed = 0;
+  long ClassOverflow = 0, ReuseLoads = 0, ReuseStores = 0;
+  long ReuseChainMax = 0, DepMax = 0, WalkMax = 0, WalkSum = 0;
+  long DescLeadSum = 0, DescLeadMax = 0, DescLeadCount = 0;
+  long StaPads = 0, StaPadAmount = 0, LdaPads = 0, LdaPadAmount = 0;
+  long CondLoadPads = 0, PhaseRelaxSkipped = 0;
+  long DowngradeNoProof = 0, DowngradeDep = 0, DowngradeCallGap = 0;
+  long DowngradeLink = 0, DowngradeVolatile = 0, DowngradeClass = 0;
+  long ContractCheckerRejected = 0;
 };
 
 struct Node {
@@ -139,6 +176,17 @@ struct Node {
   int Height = 1, Level = 0;
   bool Dropped = false, Folded = false, FoldedDrop = false;
   int DescOrdinal = -1;
+  // Stage 4c contract selection (set by analysis between schedules).
+  int MemIdx = -1;       // index into Allocator::MemOps
+  int Mode = 1;          // load contract: 0 none 1 unknown 2 guar 3 chained
+  int Dep = 0;           // guaranteed dep / chained class
+  int StoreClass = 0, StoreLink = 0;
+  bool Reuse = false;
+  int ReuseOffset = 0, ReusePred = -1; // predecessor node idx in segment
+  int ProducerNode = -1; // guaranteed named store node idx in segment
+  SmallVector<int, 8> WalkNodes; // chained walk store nodes in segment
+  int WalkLen = 0;
+  bool Volatile = false;
   unsigned Op() const { return unsigned(Aux & 0xFFFF); }
   bool varLatency() const { return Aux & VFlagVarLatency; }
   bool isMem() const { return Kind == VK_LOAD || Kind == VK_STORE; }
@@ -211,6 +259,10 @@ struct Segment {
   // Phi values live out of this segment whose old value is preserved
   // (not re-established) while the back edge republishes the new one.
   SmallVector<int, 4> PhiLiveOutCVs;
+  // Stage 4c equalisation pads appended at segment exit (before the
+  // branch): PAD 14 null store pairs equalising STA counts at joins,
+  // PAD 13 null load entries for conditional-load joins.
+  int StaPad = 0, LdaPad = 0;
 };
 
 // A value that crosses a segment boundary: produced by a segment node
@@ -249,6 +301,51 @@ struct LoopInfo {
   std::set<MachineBasicBlock *> Blocks;
   SmallVector<MachineBasicBlock *, 4> Latches;
   int Depth = 0;
+};
+
+// Stage 4c address provenance: the object an address value provably
+// points into, plus a static offset when known. Unknown base may
+// alias any global and any escaped frame object; a non-escaped frame
+// object is disjoint from unknown accesses and from every other
+// object (distinct frame indices / globals, alias-resolved).
+struct Prov {
+  enum BaseKind { Unknown, Frame, Global } Base = Unknown;
+  int FI = 0;
+  const GlobalValue *GV = nullptr;
+  bool OffKnown = false;
+  int64_t Off = 0;
+  bool Wild = false; // loop-phi self-reference wildcard (join helper)
+};
+
+struct MemOp {
+  int Seg = -1, Node = -1, Ordinal = -1;
+  bool IsLoad = false;
+  int Bytes = 8;
+  Prov P;
+  bool Volatile = false;
+  int Class = 0;      // alias class (store class / load component class)
+  int Mode = 1, Dep = 0, Link = 0, LinkTarget = -1, Producer = -1;
+  SmallVector<int, 8> Walk; // chained visited store MemOp indices
+  bool Reuse = false;
+  int ReuseOff = 0, ReusePred = -1;
+  // STA position: (StaBase, StaOff) with StaOff the count of store
+  // descriptors allocated before this descriptor in its region.
+  // Distances are exact only within one StaBase region.
+  int StaBase = -1, StaOff = -1;
+  int SeqPos = -1; // action index in first schedule of its segment
+};
+
+// A skeleton-template gap region between segments: descriptor counts
+// where static, may-alias store / call taint where not.
+struct GapRegion {
+  MachineBasicBlock *Block = nullptr;
+  int Seg = -1;  // segment it follows (Pos=1) or precedes (Pos=0)
+  int Pos = 1;
+  int StoreCount = 0, LoadCount = 0;
+  bool UnknownCount = false; // call / dynamic template
+  bool MayStore = false;     // unknown-address store descriptor(s)
+  bool Call = false;
+  bool Fallback = false;     // fallback-block expansion region
 };
 
 int latencyOf(const Node &N) {
@@ -340,7 +437,23 @@ struct Action {
   int Hand = -1;       // Pad hand / Republish target hand
   int Count = 0;       // Pad count
   int SlotFIOverride = -1; // phi temp slot for homed-phi edge copies
+  int64_t DescKey = 0; // descriptor allocation identity (stage 4c order)
 };
+
+// Descriptor allocation keys: the second (relaxed) schedule must
+// allocate descriptors in exactly the first schedule's order so STA
+// dep distances / links / anchors computed from the first stay exact.
+inline int64_t descKeyUser(int Node) { return (int64_t(1) << 56) | Node; }
+inline int64_t descKeySlotLoad(int Value) {
+  return (int64_t(2) << 56) | Value;
+}
+inline int64_t descKeySlotStore(int Value, Register R) {
+  return (int64_t(3) << 56) | (int64_t(Value) << 32) | R.id();
+}
+inline int64_t descKeyStack(int Node) { return (int64_t(4) << 56) | Node; }
+inline int64_t descKeyRelayHome(int Value) {
+  return (int64_t(5) << 56) | Value;
+}
 
 struct Allocator {
   MachineFunction &MF;
@@ -359,6 +472,12 @@ struct Allocator {
   std::set<Register> ForcedHomed;          // fallback escalation state
   std::set<MachineBasicBlock *> FallbackBlocks;
   int DummyFI = -1;
+  // Stage 4c analysis state, rebuilt per fallback attempt.
+  std::map<MachineBasicBlock *, std::set<MachineBasicBlock *>> Dom;
+  std::map<MachineBasicBlock *, std::set<MachineBasicBlock *>> Reach;
+  SmallVector<MemOp, 32> MemOps;
+  SmallVector<GapRegion, 32> Gaps;
+  std::set<int> EscapedFrame; // frame indices whose address escapes
 
   explicit Allocator(MachineFunction &MF, Stats &St)
       : MF(MF), STI(MF.getSubtarget<DAGGERSubtarget>()), St(St),
@@ -402,8 +521,10 @@ struct Allocator {
         N.Extra = MI->getOperand(O++);
       if (O < MI->getNumOperands())
         N.Extra2 = MI->getOperand(O++);
-      if (N.Kind == VK_LOAD || N.Kind == VK_STORE)
-        N.DescOrdinal = int(N.Aux >> 16);
+      if (N.Kind == VK_LOAD || N.Kind == VK_STORE) {
+        N.DescOrdinal = int((N.Aux >> 16) & 0xFFFFFFFFFFLL);
+        N.Volatile = (N.Aux >> 60) & 1;
+      }
       S.Nodes.push_back(N);
     }
     // Alias COPY dst with src (union-find over registers in segment).
@@ -926,7 +1047,8 @@ struct Allocator {
       if (Op == DAGGER::SETF || Op == DAGGER::ADJCALLSTACKDOWN ||
           Op == DAGGER::ADJCALLSTACKUP || Op == TargetOpcode::PHI ||
           Op == DAGGER::JMPX || Op == DAGGER::JMP48 || Op == DAGGER::BRNZ ||
-          Op == DAGGER::LDOP16 || Op == DAGGER::STOP16)
+          Op == DAGGER::LDOP16 || Op == DAGGER::STOP16 ||
+          Op == DAGGER::LDOPX || Op == DAGGER::STOPX)
         continue;
       if (Op == DAGGER::CALL || Op == DAGGER::CALLX ||
           Op == DAGGER::CALLR48) {
@@ -968,7 +1090,7 @@ struct Allocator {
       BlockIdx[Blocks[I]] = I;
 
     // Dominators (iterative, reachable blocks) and natural loops.
-    std::map<MachineBasicBlock *, std::set<MachineBasicBlock *>> Dom;
+    auto &Dom = this->Dom;
     std::set<MachineBasicBlock *> Reachable(Seen.begin(), Seen.end());
     for (MachineBasicBlock *B : Blocks)
       if (Reachable.count(B))
@@ -1731,6 +1853,16 @@ struct Allocator {
       }
     }
   }
+
+  // Stage 4c contract analysis helpers (defined below Scheduler).
+  Prov provOfValue(Segment &S, int Vi, std::set<Register> &Visited);
+  Prov provOfReg(Register R, std::set<Register> &Visited);
+  bool mayAliasProv(const Prov &A, int BytesA, const Prov &B, int BytesB);
+  bool accessibleProv(const Prov &P);
+  void analyzeContract(
+      const SmallVector<SmallVector<Action, 128>, 32> &FirstSeqs,
+      const SmallVector<int, 32> &MainStarts,
+      const SmallVector<int, 32> &MainEnds, bool FunctionFallback);
 };
 } // namespace
 
@@ -1762,6 +1894,19 @@ struct Scheduler {
   Allocator &A;
   Segment &S;
   Stats &St;
+  // Stage 4c second schedule: phases by operand readiness under
+  // per-hand ordinal order, descriptor allocation order fixed to the
+  // first schedule's (DescOrder), consumers gated on contract
+  // resolution inputs, relay homing forbidden (it would insert a
+  // store descriptor the contract analysis did not count).
+  bool Relaxed = false;
+  const SmallVector<int64_t, 64> *DescOrder = nullptr;
+  size_t DescPos = 0;
+  std::map<int64_t, int> DescOrderPos;
+  std::set<int> DoneSlotLoads, DoneSlotStores;
+  int RelayHomed = 0;
+  int MainStart = 0, MainEnd = 0;
+  bool InEstablishment = false;
   SmallVector<Action, 128> Seq;
   std::set<int> DoneNodes;       // compute nodes scheduled
   std::set<int> DoneDesc;        // mem nodes with descriptor scheduled
@@ -1788,7 +1933,12 @@ struct Scheduler {
     return N;
   }
 
-  Scheduler(Allocator &A, Segment &S) : A(A), S(S), St(A.St) {
+  Scheduler(Allocator &A, Segment &S, Stats &StRef, bool Relaxed = false,
+            const SmallVector<int64_t, 64> *DescOrder = nullptr)
+      : A(A), S(S), St(StRef), Relaxed(Relaxed), DescOrder(DescOrder) {
+    if (DescOrder)
+      for (int I = 0, E = DescOrder->size(); I < E; ++I)
+        DescOrderPos[(*DescOrder)[I]] = I;
     for (int H = 0; H < 16; ++H)
       HandCounter[H] = 0;
     // Agreed entry state: counters offset so each entry value sits at
@@ -1832,19 +1982,150 @@ struct Scheduler {
 
   int valIdx(Register R) { return A.valueIdx(S, R); }
 
+  bool nextDescIs(int64_t Key) {
+    return !DescOrder ||
+           (DescPos < DescOrder->size() && (*DescOrder)[DescPos] == Key);
+  }
+  bool consumeDesc(int64_t Key) {
+    if (!DescOrder || InEstablishment)
+      return true;
+    if (!nextDescIs(Key))
+      return false;
+    DescPos++;
+    return true;
+  }
+  int descOrderOf(int64_t Key) {
+    auto It = DescOrderPos.find(Key);
+    return It == DescOrderPos.end() ? INT_MAX : It->second;
+  }
+
+  // Contract resolution readiness (stage 4c): a load result slot may
+  // be read only once the inputs its contract mode waits for have
+  // been scheduled in program order (Sail sequential readiness:
+  // reading an unresolved slot is a contract breach). Unknown mode
+  // drains to its anchor: every older store's phases plus every
+  // older load's resolution. Guaranteed waits for the named store;
+  // chained for the walk stores; none for nothing but its address.
+  bool loadResolved(Node &N, int Depth = 0) {
+    if (!Relaxed)
+      return DonePhase.count({N.Idx, 13}) > 0;
+    if (Depth > 512)
+      return false;
+    // Address arrived: own phase, or reuse predecessor's phase.
+    if (N.Reuse) {
+      if (N.ReusePred < 0)
+        return false;
+      Node &Pred = S.Nodes[N.ReusePred];
+      if (Pred.Reuse) {
+        if (!loadResolved(Pred, Depth + 1) && Pred.Kind == VK_LOAD)
+          return false;
+      } else if (!DonePhase.count({Pred.Idx, 13}))
+        return false;
+    } else if (!DonePhase.count({N.Idx, 13})) {
+      return false;
+    }
+    switch (N.Mode) {
+    case 0: // none
+      return true;
+    case 2: // guaranteed: named store phases (same segment only;
+            // an earlier segment's phases are all scheduled by exit)
+      if (N.ProducerNode < 0)
+        return true;
+      return DonePhase.count({N.ProducerNode, 14}) &&
+             DonePhase.count({N.ProducerNode, 15});
+    case 3: // chained: walk store phases
+      for (int W : N.WalkNodes)
+        if (!DonePhase.count({W, 14}) || !DonePhase.count({W, 15}))
+          return false;
+      return true;
+    default: // unknown: drain to anchor
+      for (Node &M : S.Nodes) {
+        if (M.Dropped || !M.isMem() || M.DescOrdinal >= N.DescOrdinal)
+          continue;
+        if (M.Kind == VK_STORE) {
+          if (!DoneDesc.count(M.Idx))
+            return false; // descriptor order: cannot happen if older
+          if (M.Reuse) {
+            if (!DonePhase.count({M.Idx, 15}))
+              return false;
+          } else if (!DonePhase.count({M.Idx, 14}) ||
+                     !DonePhase.count({M.Idx, 15})) {
+            return false;
+          }
+        } else if (!loadResolved(M, Depth + 1)) {
+          return false;
+        }
+      }
+      // Slot/stack store descriptors allocated before this load are
+      // in its anchor: they must be scheduled (descriptor order
+      // guarantees this once the load descriptor itself scheduled).
+      return DoneDesc.count(N.Idx) > 0;
+    }
+  }
+  // Unknown-mode frame slot / capture-stack load resolution: drains
+  // to the anchor snapshot at its descriptor allocation point.
+  bool slotResolved(int64_t Key) {
+    if (!Relaxed)
+      return true;
+    int Pos = descOrderOf(Key);
+    for (Node &M : S.Nodes) {
+      if (M.Dropped || !M.isMem())
+        continue;
+      if (descOrderOf(descKeyUser(M.Idx)) >= Pos)
+        continue;
+      if (M.Kind == VK_STORE) {
+        if (!DoneDesc.count(M.Idx))
+          return false;
+        if (M.Reuse) {
+          if (!DonePhase.count({M.Idx, 15}))
+            return false;
+        } else if (!DonePhase.count({M.Idx, 14}) ||
+                   !DonePhase.count({M.Idx, 15})) {
+          return false;
+        }
+      } else if (!loadResolved(M)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   bool producerDone(int Vi) {
     Value &V = S.Values[Vi];
     if (V.Homed)
-      return SlotLoaded.count(Vi) > 0 ||
+      return (SlotLoaded.count(Vi) > 0 &&
+              slotResolved(descKeySlotLoad(Vi))) ||
              (V.LiveOut && RemainingUses[Vi] == 1);
     if (V.Producer == -3)
       return true; // agreed entry value
     if (V.Producer < 0)
-      return SlotLoaded.count(Vi) > 0; // homed live-in
+      return SlotLoaded.count(Vi) > 0 &&
+             slotResolved(descKeySlotLoad(Vi)); // homed live-in
     Node &P = S.Nodes[V.Producer];
     if (P.Kind == VK_LOAD)
-      return DonePhase.count({P.Idx, 13}) > 0;
+      return loadResolved(P);
+    if (P.Kind == VK_CAPTURE_STACK)
+      return DoneNodes.count(P.Idx) > 0 &&
+             slotResolved(descKeyStack(P.Idx));
     return DoneNodes.count(P.Idx) > 0;
+  }
+  // Refresh Readable for window values after a phase/descriptor
+  // schedules: relay and consumer paths key off it.
+  void refreshReadable() {
+    if (!Relaxed)
+      return;
+    for (int I = 0, E = S.Values.size(); I < E; ++I) {
+      Value &V = S.Values[I];
+      if (!V.Produced || V.Readable)
+        continue;
+      if (V.Producer >= 0 && S.Nodes[V.Producer].Kind == VK_LOAD)
+        V.Readable = loadResolved(S.Nodes[V.Producer]);
+      else if (V.Producer >= 0 &&
+               S.Nodes[V.Producer].Kind == VK_CAPTURE_STACK)
+        V.Readable = slotResolved(descKeyStack(V.Producer));
+      else if (SlotLoaded.count(I))
+        V.Readable = slotResolved(descKeySlotLoad(I));
+    }
   }
   bool chainStarted(int NodeIdx) {
     Node &N = S.Nodes[NodeIdx];
@@ -1914,8 +2195,12 @@ struct Scheduler {
     // (remedy ladder, design section 3.4; a relay is one instruction,
     // homing is a store descriptor plus a reload descriptor).
     if (V.Relays >= 8 && V.LiveOutRegs.size() <= 1) {
+      if (Relaxed)
+        return false; // homing would insert an uncounted descriptor
+      RelayHomed++;
       Action Act;
       Act.Ty = Action::SlotStoreAct;
+      Act.DescKey = descKeyRelayHome(Vi);
       Act.Value = Vi;
       Act.SlotReg = V.LiveOutRegs.empty() ? V.Rep : V.LiveOutRegs[0];
       V.HomedSlot = Act.SlotReg;
@@ -1960,10 +2245,12 @@ struct Scheduler {
     }
     if (BestHand < 0) {
       // Every hand would expire another value: memory-home instead.
-      if (V.LiveOutRegs.size() > 1)
+      if (V.LiveOutRegs.size() > 1 || Relaxed)
         return false;
+      RelayHomed++;
       Action Act;
       Act.Ty = Action::SlotStoreAct;
+      Act.DescKey = descKeyRelayHome(Vi);
       Act.Value = Vi;
       Act.SlotReg = V.LiveOutRegs.empty() ? V.Rep : V.LiveOutRegs[0];
       V.HomedSlot = Act.SlotReg;
@@ -2044,9 +2331,14 @@ struct Scheduler {
     }
     if (N.Kind == VK_CAPTURE_STACK && !remedyBeforeWrite(-1, 1))
       return false;
+    if ((N.Kind == VK_CAPTURE_STACK || N.Kind == VK_PUBLISH_STACK) &&
+        !consumeDesc(descKeyStack(N.Idx)))
+      return false;
     Action Act;
     Act.Ty = Action::NodeAct;
     Act.Node = N.Idx;
+    if (N.Kind == VK_CAPTURE_STACK || N.Kind == VK_PUBLISH_STACK)
+      Act.DescKey = descKeyStack(N.Idx);
     Seq.push_back(Act);
     DoneNodes.insert(N.Idx);
     if (N.Chain >= 0)
@@ -2057,7 +2349,7 @@ struct Scheduler {
       St.Publishes++;
     if (DstV) {
       DstV->Produced = true;
-      DstV->Readable = true;
+      DstV->Readable = N.Kind != VK_CAPTURE_STACK || !Relaxed;
       if (N.Kind == VK_CAPTURE_STACK) {
         DescCounter++;
         DstV->WindowDescIdx = DescCounter;
@@ -2088,15 +2380,19 @@ struct Scheduler {
     }
     if (!remedyBeforeWrite(-1, 1))
       return false;
+    if (!consumeDesc(descKeySlotLoad(Vi)))
+      return false;
     Value &V = S.Values[Vi];
     Action Act;
     Act.Ty = Action::SlotLoadAct;
     Act.Value = Vi;
     Act.SlotReg = V.Homed ? V.HomedSlot : V.Rep;
+    Act.DescKey = descKeySlotLoad(Vi);
     Seq.push_back(Act);
     DescCounter++;
+    DoneSlotLoads.insert(Vi);
     V.Produced = true;
-    V.Readable = true;
+    V.Readable = slotResolved(descKeySlotLoad(Vi));
     V.WindowDescIdx = DescCounter;
     V.HandWriteIdx = -1;
     SlotLoaded.insert(Vi);
@@ -2107,9 +2403,12 @@ struct Scheduler {
   bool scheduleDesc(Node &N) {
     if (N.Kind == VK_LOAD && !remedyBeforeWrite(-1, 1))
       return false;
+    if (!consumeDesc(descKeyUser(N.Idx)))
+      return false;
     Action Act;
     Act.Ty = Action::DescAct;
     Act.Node = N.Idx;
+    Act.DescKey = descKeyUser(N.Idx);
     Seq.push_back(Act);
     DoneDesc.insert(N.Idx);
     St.Descriptors++;
@@ -2118,6 +2417,16 @@ struct Scheduler {
       Value &V = S.Values[valIdx(N.Dst)];
       V.Produced = true;
       V.WindowDescIdx = DescCounter;
+    }
+    if (N.Reuse) {
+      // No address phase: binds to the predecessor descriptor's
+      // address + offset. The address value use is discharged here
+      // (the computation itself still schedules; only the phase is
+      // saved). Mark the address phase done for ordinal accounting;
+      // resolution still waits for the predecessor's phase.
+      DonePhase.insert({N.Idx, N.Kind == VK_LOAD ? 13 : 14});
+      RemainingUses[valIdx(N.Srcs[0])]--;
+      refreshReadable();
     }
     return true;
   }
@@ -2135,7 +2444,8 @@ struct Scheduler {
     Seq.push_back(Act);
     DonePhase.insert({N.Idx, Hand});
     if (N.Kind == VK_LOAD)
-      S.Values[valIdx(N.Dst)].Readable = true;
+      S.Values[valIdx(N.Dst)].Readable = loadResolved(N);
+    refreshReadable();
     RemainingUses[Vi]--;
     if (N.Kind == VK_LOAD)
       CursorColour = cursorAfterPhase(N, SrcReg);
@@ -2170,13 +2480,17 @@ struct Scheduler {
       return true;
     }
     for (Register R : V.LiveOutRegs) {
+      if (!consumeDesc(descKeySlotStore(Vi, R)))
+        return false;
       Action Act;
       Act.Ty = Action::SlotStoreAct;
       Act.Value = Vi;
       Act.SlotReg = R;
       Act.SlotDef = V.Producer >= 0;
+      Act.DescKey = descKeySlotStore(Vi, R);
       Seq.push_back(Act);
     }
+    DoneSlotStores.insert(Vi);
     RemainingUses[Vi]--;
     LiveOutStored.insert(Vi);
     St.BoundaryHomes++;
@@ -2252,6 +2566,7 @@ struct Scheduler {
         Seq.push_back(Store);
       }
     }
+    MainStart = int(Seq.size());
     // Descriptor order (ordinal constraint) and per-hand phase order.
     SmallVector<int, 32> DescOrder;
     for (Node &N : S.Nodes)
@@ -2269,19 +2584,31 @@ struct Scheduler {
       }
       return true;
     };
-    // Phases dispatch in descriptor order across kinds: an unknown-mode
-    // load phase before an older store's phases would resolve against
-    // stale memory in program order (Sail contract breach), and a store
-    // phase before an older load's phase would change its result.
-    // Descriptors still allocate early; only phases serialise.
+    // Phase order. First schedule (serial): phases dispatch in
+    // descriptor order across kinds, the 4b discipline. Second
+    // schedule (relaxed, stage 4c): phases bind by ordinal per hand,
+    // so only same-hand order is architectural; cross-hand/cross-kind
+    // phases place by operand readiness, and consumers gate on
+    // contract resolution inputs (loadResolved), which is what makes
+    // the relaxation sound under every contract mode.
     auto prevPhaseDone = [&](int NodeIdx, int Hand) {
-      (void)Hand;
       for (int D : DescOrder) {
         if (D == NodeIdx)
           return true;
         Node &DN = S.Nodes[D];
         if (!DoneDesc.count(D))
           return false;
+        if (Relaxed) {
+          // Same hand only: h13 phases in load order, h14/h15 in
+          // store order. Reuse descriptors consume no address phase.
+          if (Hand == 13 && DN.Kind == VK_LOAD &&
+              !DonePhase.count({D, 13}))
+            return false;
+          if (Hand != 13 && DN.Kind == VK_STORE &&
+              !DonePhase.count({D, Hand}))
+            return false;
+          continue;
+        }
         if (DN.Kind == VK_LOAD && !DonePhase.count({D, 13}))
           return false;
         if (DN.Kind == VK_STORE &&
@@ -2357,8 +2684,19 @@ struct Scheduler {
             Value &V = S.Values[Vi];
             if (V.Producer >= 0 && !V.Homed && !producerDone(Vi))
               Ready = false;
+            // A homed/live-in source materialises by slot load inside
+            // scheduleNode; under descriptor-order constraint that
+            // load must be the next descriptor to allocate.
+            if (Relaxed && (V.Producer == -1 || V.Homed) &&
+                !SlotLoaded.count(Vi) &&
+                !nextDescIs(descKeySlotLoad(Vi)))
+              Ready = false;
             Slack = std::min(Slack, slackOf(Vi));
           }
+          if ((N.Kind == VK_CAPTURE_STACK ||
+               N.Kind == VK_PUBLISH_STACK) &&
+              !nextDescIs(descKeyStack(N.Idx)))
+            Ready = false;
           if (!Ready)
             continue;
           Cand C;
@@ -2367,10 +2705,14 @@ struct Scheduler {
           C.Delta = N.Chain >= 0 ? deltaTo(S.Chains[N.Chain].Colour) : 0;
           Cands.push_back(C);
         }
-        if (N.isMem() && !DoneDesc.count(N.Idx) && prevDescDone(N.Idx)) {
-          // Descriptor at address-computation start (section 5.1).
+        if (N.isMem() && !DoneDesc.count(N.Idx) && prevDescDone(N.Idx) &&
+            nextDescIs(descKeyUser(N.Idx))) {
+          // Descriptor at address-computation start (section 5.1);
+          // a reuse descriptor needs no address value at all.
           bool Started = true;
           for (Register R : N.Srcs) {
+            if (N.Reuse)
+              break;
             Value &V = S.Values[valIdx(R)];
             if (V.Producer >= 0 && !chainStarted(V.Producer) &&
                 !producerDone(valIdx(R)))
@@ -2400,9 +2742,21 @@ struct Scheduler {
             Value &V = S.Values[Vi];
             if (V.Producer >= 0 && !V.Homed && !producerDone(Vi))
               continue;
+            if (Relaxed && (V.Producer == -1 || V.Homed) &&
+                !SlotLoaded.count(Vi) &&
+                !nextDescIs(descKeySlotLoad(Vi)))
+              continue;
             Cand C;
             C.Kind = 2; C.Node = N.Idx; C.Hand = Ph.first;
-            C.Slack = slackOf(Vi); C.Level = N.Level;
+            C.Slack = slackOf(Vi);
+            // A phase that resolves a pending window value inherits
+            // that value's deadline urgency.
+            if (Relaxed)
+              for (int I = 0, E = S.Values.size(); I < E; ++I)
+                if (S.Values[I].Produced && !S.Values[I].Readable &&
+                    RemainingUses[I] > 0)
+                  C.Slack = std::min(C.Slack, slackOf(I));
+            C.Level = N.Level;
             C.Height = N.Height; C.Idx = N.Idx;
             Cands.push_back(C);
           }
@@ -2412,14 +2766,16 @@ struct Scheduler {
       for (int I = 0, E = S.Values.size(); I < E; ++I) {
         Value &V = S.Values[I];
         if (V.Producer == -1 && RemainingUses[I] > 0 &&
-            !SlotLoaded.count(I)) {
+            !SlotLoaded.count(I) && nextDescIs(descKeySlotLoad(I))) {
           Cand C;
           C.Kind = 3; C.Value = I; C.Level = 0; C.Height = 64; C.Idx = -1;
           Cands.push_back(C);
         }
         if (needsSlotStore(V) && !LiveOutStored.count(I) &&
             producerDone(I) &&
-            RemainingUses[I] == 1 + exitUseCount(I)) {
+            RemainingUses[I] == 1 + exitUseCount(I) &&
+            (V.LiveOutRegs.empty() ||
+             nextDescIs(descKeySlotStore(I, V.LiveOutRegs[0])))) {
           Cand C;
           C.Kind = 4; C.Value = I; C.Slack = slackOf(I);
           C.Level = 100000; C.Idx = INT_MAX;
@@ -2447,7 +2803,17 @@ struct Scheduler {
       };
       // Priority: feasibility (deadline slack) > issue shape
       // (breadth-first level, critical height) > cursor > width.
+      // Load-result window pressure: a pending window value near its
+      // 96-descriptor deadline makes consumers/phases win over new
+      // descriptor allocation (window remedy ladder, section 5.1).
+      int WindowSlack = INT_MAX;
+      for (int I = 0, E = S.Values.size(); I < E; ++I)
+        if (S.Values[I].Produced && S.Values[I].WindowDescIdx >= 0 &&
+            RemainingUses[I] > 0)
+          WindowSlack = std::min(WindowSlack, slackOf(I));
       llvm::sort(Cands, [&](const Cand &A, const Cand &B) {
+        if (WindowSlack <= 8 && (A.Kind == 1) != (B.Kind == 1))
+          return B.Kind == 1;
         if (PendingExports > 180) {
           bool PA = producesExport(A), PB = producesExport(B);
           if (PA != PB)
@@ -2507,8 +2873,11 @@ struct Scheduler {
     }
     if (!allDone())
       return false;
+    MainEnd = int(Seq.size());
+    InEstablishment = true;
     if (!planEstablishments())
       return false;
+    InEstablishment = false;
     // Branch node last, after exit establishments: its condition or
     // target is read from allocator placement at the block end.
     for (Node &N : S.Nodes) {
@@ -2533,6 +2902,9 @@ struct Scheduler {
 
   bool readableNow(int Vi) {
     Value &V = S.Values[Vi];
+    if (Relaxed && V.Produced && !V.Readable &&
+        (V.WindowDescIdx >= 0 || SlotLoaded.count(Vi)))
+      return false; // contract inputs not yet scheduled
     if (V.Homed)
       return SlotLoaded.count(Vi) > 0;
     if (V.Producer == -1)
@@ -2761,6 +3133,32 @@ struct Scheduler {
         Pos++;
       }
     }
+    // Stage 4c equalisation pads at segment exit, after every
+    // establishment read and before the branch: PAD 14 null store
+    // pairs (STA count invariance at joins) and PAD 13 null load
+    // entries (conditional-load LDA invariance). Null entries are
+    // born ready, consume no phase ordinal, and PAD 14 updates no
+    // alias-class frontier (section 7.6).
+    for (int HandCount : {14, 13}) {
+      int Count = HandCount == 14 ? S.StaPad : S.LdaPad;
+      while (Count > 0) {
+        int Chunk = std::min(Count, 31);
+        Action Pad;
+        Pad.Ty = Action::PadAct;
+        Pad.Hand = HandCount;
+        Pad.Count = Chunk;
+        Seq.push_back(Pad);
+        HandCounter[HandCount] += Chunk;
+        if (HandCount == 14) {
+          St.StaPads++;
+          St.StaPadAmount += Chunk;
+        } else {
+          St.LdaPads++;
+          St.LdaPadAmount += Chunk;
+        }
+        Count -= Chunk;
+      }
+    }
     // Record final distances of preserved old phi values.
     for (int Ci : S.PhiLiveOutCVs) {
       int Vi = -1;
@@ -2783,6 +3181,1130 @@ struct Scheduler {
 };
 } // namespace
 
+//=== Stage 4c contract analysis (design section 5) ===
+//
+// Analysis lives in the allocator backend, not MemorySSA: the GISel
+// pipeline preserves no MemorySSA to the machine function, the
+// selector discards MachineMemOperand alias info into VOPs, and the
+// final descriptor stream contains slot/gap/PEI accesses plus
+// scheduling-determined STA positions that MemorySSA never sees.
+// The proof substrate is address provenance over the VOP DAG
+// (frame/global object + static offset), escape analysis, CFG
+// dominance/reachability, and exact STA offsets from the first
+// schedule with PAD 14 join equalisation. Every mode above unknown
+// is admitted only on a complete proof (D7); anything incomplete
+// downgrades to unknown, the always-correct floor.
+
+namespace {
+
+Prov joinProv(const Prov &A, const Prov &B) {
+  if (A.Wild && B.Wild)
+    return A;
+  if (A.Wild) {
+    Prov R = B;
+    R.OffKnown = false;
+    return R;
+  }
+  if (B.Wild) {
+    Prov R = A;
+    R.OffKnown = false;
+    return R;
+  }
+  if (A.Base == Prov::Unknown || B.Base == Prov::Unknown)
+    return Prov();
+  if (A.Base != B.Base)
+    return Prov();
+  if (A.Base == Prov::Frame && A.FI != B.FI)
+    return Prov();
+  if (A.Base == Prov::Global && A.GV != B.GV)
+    return Prov();
+  Prov R = A;
+  if (!A.OffKnown || !B.OffKnown || A.Off != B.Off)
+    R.OffKnown = false;
+  return R;
+}
+
+const GlobalValue *resolveGlobal(const GlobalValue *GV) {
+  if (auto *GA = dyn_cast<GlobalAlias>(GV))
+    if (auto *Aliasee = dyn_cast<GlobalValue>(GA->getAliasee()))
+      return resolveGlobal(Aliasee);
+  return GV;
+}
+
+} // namespace
+
+Prov Allocator::provOfReg(Register R, std::set<Register> &Visited) {
+  if (!Visited.insert(R).second) {
+    Prov W;
+    W.Wild = true;
+    return W;
+  }
+  auto It = CrossOfReg.find(R);
+  if (It != CrossOfReg.end()) {
+    CrossVal &CV = Cross[It->second];
+    if (CV.PhiIdx >= 0) {
+      Prov Result;
+      bool First = true;
+      for (auto &In : Phis[CV.PhiIdx].Incoming) {
+        Prov P = provOfReg(In.first, Visited);
+        Result = First ? P : joinProv(Result, P);
+        First = false;
+      }
+      return Result;
+    }
+    if (CV.ProducerSeg >= 0) {
+      Segment &PS = Segments[CV.ProducerSeg];
+      return provOfValue(PS, CV.ProducerVal, Visited);
+    }
+    return Prov();
+  }
+  // Segment-local producer search.
+  for (Segment &S : Segments) {
+    int Vi = valueIdx(S, R);
+    if (Vi >= 0 && S.Values[Vi].Producer >= 0)
+      return provOfValue(S, Vi, Visited);
+  }
+  return Prov();
+}
+
+Prov Allocator::provOfValue(Segment &S, int Vi,
+                            std::set<Register> &Visited) {
+  Value &V = S.Values[Vi];
+  if (V.Producer < 0) {
+    if (V.CrossIdx >= 0)
+      return provOfReg(V.Rep, Visited);
+    return Prov();
+  }
+  Node &N = S.Nodes[V.Producer];
+  auto srcProv = [&](Register R) {
+    int SVi = valueIdx(S, R);
+    if (SVi >= 0 && S.Values[SVi].Producer >= 0)
+      return provOfValue(S, SVi, Visited);
+    return provOfReg(R, Visited);
+  };
+  auto constOf = [&](Register R, int64_t &Out) {
+    int SVi = valueIdx(S, R);
+    if (SVi < 0 || S.Values[SVi].Producer < 0)
+      return false;
+    Node &P = S.Nodes[S.Values[SVi].Producer];
+    if (P.Kind == VK_LI) {
+      Out = P.Imm;
+      return true;
+    }
+    return false;
+  };
+  switch (N.Kind) {
+  case VK_FRAMEADDR: {
+    Prov P;
+    P.Base = Prov::Frame;
+    P.FI = N.Extra ? N.Extra->getIndex() : 0;
+    P.OffKnown = true;
+    P.Off = 0;
+    return P;
+  }
+  case VK_LIADDR: {
+    if (N.Extra && N.Extra->isGlobal()) {
+      Prov P;
+      P.Base = Prov::Global;
+      P.GV = resolveGlobal(N.Extra->getGlobal());
+      P.OffKnown = true;
+      P.Off = 0;
+      return P;
+    }
+    return Prov();
+  }
+  case VK_RIOP:
+    if (N.Op() == DAGGER::ADDI48) {
+      Prov P = srcProv(N.Srcs[0]);
+      if (P.OffKnown)
+        P.Off += N.Imm;
+      return P;
+    }
+    return Prov();
+  case VK_BINOP: {
+    if (N.Op() != DAGGER::ADD48 && N.Op() != DAGGER::SUB48)
+      return Prov();
+    Prov A = srcProv(N.Srcs[0]);
+    int64_t C;
+    if (A.Base != Prov::Unknown && constOf(N.Srcs[1], C)) {
+      if (A.OffKnown)
+        A.Off += N.Op() == DAGGER::ADD48 ? C : -C;
+      return A;
+    }
+    if (N.Op() == DAGGER::ADD48) {
+      Prov B = srcProv(N.Srcs[1]);
+      if (B.Base != Prov::Unknown && constOf(N.Srcs[0], C)) {
+        if (B.OffKnown)
+          B.Off += C;
+        return B;
+      }
+      // base + index: object known, offset unknown.
+      if (A.Base != Prov::Unknown && B.Base == Prov::Unknown) {
+        A.OffKnown = false;
+        return A;
+      }
+      if (B.Base != Prov::Unknown && A.Base == Prov::Unknown) {
+        B.OffKnown = false;
+        return B;
+      }
+    } else if (A.Base != Prov::Unknown) {
+      Prov B = srcProv(N.Srcs[1]);
+      if (B.Base == Prov::Unknown) {
+        A.OffKnown = false; // base - index
+        return A;
+      }
+    }
+    return Prov();
+  }
+  case VK_COPY:
+    return srcProv(N.Srcs[0]);
+  case VK_SEL:
+    return joinProv(srcProv(N.Srcs[1]), srcProv(N.Srcs[2]));
+  default:
+    return Prov();
+  }
+}
+
+bool Allocator::mayAliasProv(const Prov &A, int BytesA, const Prov &B,
+                             int BytesB) {
+  bool AKnown = A.Base != Prov::Unknown && !A.Wild;
+  bool BKnown = B.Base != Prov::Unknown && !B.Wild;
+  if (AKnown && BKnown) {
+    if (A.Base != B.Base)
+      return false;
+    if (A.Base == Prov::Frame && A.FI != B.FI)
+      return false;
+    if (A.Base == Prov::Global && A.GV != B.GV)
+      return false;
+    if (A.OffKnown && B.OffKnown) {
+      // Static-offset equal-or-disjoint reasoning (section 5.2).
+      if (A.Off + BytesA <= B.Off || B.Off + BytesB <= A.Off)
+        return false;
+    }
+    return true;
+  }
+  if (AKnown != BKnown) {
+    const Prov &K = AKnown ? A : B;
+    // An unknown pointer may name any global, and a frame object
+    // only once its address has escaped this function.
+    if (K.Base == Prov::Global)
+      return true;
+    return EscapedFrame.count(K.FI) > 0;
+  }
+  return true;
+}
+
+bool Allocator::accessibleProv(const Prov &P) {
+  // Reachable by a call or an unknown-address store.
+  if (P.Base == Prov::Frame)
+    return EscapedFrame.count(P.FI) > 0;
+  return true; // global or unknown
+}
+
+void Allocator::analyzeContract(
+    const SmallVector<SmallVector<Action, 128>, 32> &FirstSeqs,
+    const SmallVector<int, 32> &MainStarts,
+    const SmallVector<int, 32> &MainEnds, bool FunctionFallback) {
+  bool ContractOn = contractEnabled() && !FunctionFallback;
+  // Reachability (including cycle self-reach for loop iterations).
+  for (MachineBasicBlock *B : Blocks) {
+    std::set<MachineBasicBlock *> Seen;
+    SmallVector<MachineBasicBlock *, 16> Work;
+    for (MachineBasicBlock *Succ : B->successors())
+      Work.push_back(Succ);
+    while (!Work.empty()) {
+      MachineBasicBlock *Cur = Work.pop_back_val();
+      if (!Seen.insert(Cur).second)
+        continue;
+      for (MachineBasicBlock *Succ : Cur->successors())
+        Work.push_back(Succ);
+    }
+    Reach[B] = Seen;
+  }
+  auto inLoopBlock = [&](MachineBasicBlock *B) { return inLoop(B); };
+
+  // Collect memory ops with provenance.
+  for (Segment &S : Segments) {
+    for (Node &N : S.Nodes) {
+      if (N.Dropped || !N.isMem())
+        continue;
+      MemOp M;
+      M.Seg = S.SegIdx;
+      M.Node = N.Idx;
+      M.Ordinal = N.DescOrdinal;
+      M.IsLoad = N.Kind == VK_LOAD;
+      M.Bytes = int(N.Aux & 0xFF);
+      M.Volatile = N.Volatile;
+      int Vi = valueIdx(S, N.Srcs[0]);
+      std::set<Register> Visited;
+      M.P = Vi >= 0 ? provOfValue(S, Vi, Visited) : Prov();
+      if (M.P.Wild)
+        M.P = Prov();
+      N.MemIdx = int(MemOps.size());
+      MemOps.push_back(M);
+    }
+  }
+
+  // Escape analysis: a known-base value used anywhere other than as
+  // a load/store address, pointer arithmetic, phi/select arm, or
+  // comparison escapes its frame object.
+  for (Segment &S : Segments) {
+    for (int Vi = 0, E = S.Values.size(); Vi < E; ++Vi) {
+      Value &V = S.Values[Vi];
+      std::set<Register> Visited;
+      Prov P = provOfValue(S, Vi, Visited);
+      if (P.Base != Prov::Frame || P.Wild)
+        continue;
+      bool Escapes = V.BarrierUse;
+      for (int C : V.Consumers) {
+        Node &CN = S.Nodes[C];
+        if (CN.Dropped)
+          continue;
+        if (CN.isMem() && !CN.Srcs.empty() &&
+            valueIdx(S, CN.Srcs[0]) == Vi)
+          continue; // address use
+        if (CN.Kind == VK_RIOP && CN.Op() == DAGGER::ADDI48)
+          continue;
+        if (CN.Kind == VK_BINOP &&
+            (CN.Op() == DAGGER::ADD48 || CN.Op() == DAGGER::SUB48 ||
+             CN.Op() == DAGGER::SLT48 || CN.Op() == DAGGER::SLTU48))
+          continue;
+        if (CN.Kind == VK_COPY || CN.Kind == VK_BRCOND ||
+            CN.Kind == VK_BRIND)
+          continue;
+        if (CN.Kind == VK_SEL && CN.Srcs.size() == 3 &&
+            valueIdx(S, CN.Srcs[0]) != Vi)
+          continue;
+        Escapes = true;
+      }
+      if (Escapes)
+        EscapedFrame.insert(P.FI);
+    }
+  }
+  // Recompute provenance now that escape state is known is not
+  // needed (provenance itself is escape-independent).
+
+  // Gap regions.
+  auto scanGap = [&](ArrayRef<MachineInstr *> Gap, Segment &S, int Pos) {
+    if (Gap.empty())
+      return;
+    GapRegion G;
+    G.Block = S.MBB;
+    G.Seg = S.SegIdx;
+    G.Pos = Pos;
+    for (MachineInstr *MI : Gap) {
+      unsigned Op = MI->getOpcode();
+      if (Op == DAGGER::LDOP16 || Op == DAGGER::LDOPX ||
+          Op == DAGGER::LOAD_SLOT || Op == DAGGER::LOAD_INCOMING)
+        G.LoadCount++;
+      else if (Op == DAGGER::STOP16 || Op == DAGGER::STOPX) {
+        G.StoreCount++;
+        G.MayStore = true; // unknown-address template store, class 0
+      } else if (Op == DAGGER::STORE_SLOT ||
+                 Op == DAGGER::STORE_OUTGOING)
+        G.StoreCount++; // frame-private
+      else if (Op == DAGGER::STORE_BYTES) {
+        int64_t Size = MI->getOperand(2).getImm();
+        int64_t Done = 0;
+        while (Done < Size) {
+          int64_t Remain = Size - Done;
+          Done += Remain >= 8 ? 8 : Remain >= 4 ? 4 : Remain >= 2 ? 2 : 1;
+          G.StoreCount++;
+        }
+      } else if (Op == DAGGER::VA_START) {
+        G.StoreCount++;
+        G.MayStore = true;
+      } else if (Op == DAGGER::CALL || Op == DAGGER::CALLX ||
+                 Op == DAGGER::CALLR48) {
+        G.UnknownCount = true;
+        G.MayStore = true;
+        G.Call = true;
+      } else if (Op == DAGGER::PAD) {
+        int Hand = int(MI->getOperand(0).getImm());
+        int Count = int(MI->getOperand(1).getImm());
+        if (Hand == 13)
+          G.LoadCount += Count;
+        else if (Hand == 14)
+          G.StoreCount += Count;
+      } else if (MI->mayStore()) {
+        G.UnknownCount = true;
+        G.MayStore = true;
+      } else if (MI->mayLoad()) {
+        G.UnknownCount = true;
+      }
+    }
+    Gaps.push_back(G);
+  };
+  for (Segment &S : Segments) {
+    if (S.FirstInBlock)
+      scanGap(S.GapBefore, S, 0);
+    scanGap(S.GapAfter, S, 1);
+    if (FallbackBlocks.count(S.MBB)) {
+      GapRegion G;
+      G.Block = S.MBB;
+      G.Seg = S.SegIdx;
+      G.Pos = 0;
+      G.UnknownCount = true;
+      G.MayStore = true;
+      G.Fallback = true;
+      Gaps.push_back(G);
+    }
+  }
+
+  // Descriptor events and counts from first schedules.
+  struct Ev {
+    int64_t Key = 0;
+    int Mem = -1;   // MemOp index for user descriptors
+    int Kind = 0;   // 0 load, 1 store (descriptor kind)
+    bool User = false;
+    int StaBefore = 0, SeqPos = -1;
+  };
+  SmallVector<SmallVector<Ev, 32>, 32> SegEvents(Segments.size());
+  SmallVector<int, 32> SegStores(Segments.size(), 0);
+  SmallVector<int, 32> SegLoads(Segments.size(), 0);
+  for (Segment &S : Segments) {
+    int Sta = 0, Lda = 0;
+    const auto &Seq = FirstSeqs[S.SegIdx];
+    for (int I = 0, E = Seq.size(); I < E; ++I) {
+      const Action &Act = Seq[I];
+      Ev Event;
+      Event.Key = Act.DescKey;
+      Event.StaBefore = Sta;
+      Event.SeqPos = I;
+      bool IsDesc = true;
+      switch (Act.Ty) {
+      case Action::DescAct: {
+        Node &N = S.Nodes[Act.Node];
+        Event.Mem = N.MemIdx;
+        Event.User = true;
+        Event.Kind = N.Kind == VK_STORE ? 1 : 0;
+        if (Event.Mem >= 0) {
+          MemOps[Event.Mem].StaOff = Sta; // relative, fixed up below
+          MemOps[Event.Mem].SeqPos = I;
+        }
+        if (Event.Kind == 1) Sta++; else Lda++;
+        break;
+      }
+      case Action::SlotLoadAct:
+        Event.Kind = 0; Lda++;
+        break;
+      case Action::SlotStoreAct:
+        Event.Kind = 1; Sta++;
+        break;
+      case Action::NodeAct: {
+        Node &N = S.Nodes[Act.Node];
+        if (N.Kind == VK_CAPTURE_STACK) { Event.Kind = 0; Lda++; }
+        else if (N.Kind == VK_PUBLISH_STACK) { Event.Kind = 1; Sta++; }
+        else IsDesc = false;
+        break;
+      }
+      case Action::PadAct:
+        if (Act.Hand == 14) { Event.Kind = 1; Sta += Act.Count; }
+        else if (Act.Hand == 13) { Event.Kind = 0; Lda += Act.Count; }
+        else IsDesc = false;
+        break;
+      default:
+        IsDesc = false;
+        break;
+      }
+      if (IsDesc && I >= MainStarts[S.SegIdx] && I < MainEnds[S.SegIdx])
+        SegEvents[S.SegIdx].push_back(Event);
+    }
+    SegStores[S.SegIdx] = Sta;
+    SegLoads[S.SegIdx] = Lda;
+  }
+
+  // STA offset assignment with PAD 14 join equalisation. Offsets are
+  // (region base, value); distances are exact only within a region.
+  // A call / unknown-count gap / loop header / unequalisable join
+  // starts a new region. Two passes: the first decides pads, the
+  // second recomputes offsets including them.
+  std::map<MachineBasicBlock *, std::pair<int, int>> BlockEntry, BlockExit;
+  SmallVector<std::pair<int, int>, 32> SegEntry(Segments.size(), {-1, 0});
+  std::set<MachineBasicBlock *> LoopHeaders;
+  for (LoopInfo &L : Loops)
+    LoopHeaders.insert(L.Header);
+  auto gapAfter = [&](Segment &S) -> const GapRegion * {
+    for (auto &G : Gaps)
+      if (G.Seg == S.SegIdx && G.Pos == 1 && !G.Fallback)
+        return &G;
+    return nullptr;
+  };
+  auto gapBefore = [&](Segment &S) -> const GapRegion * {
+    for (auto &G : Gaps)
+      if (G.Seg == S.SegIdx && G.Pos == 0 && !G.Fallback)
+        return &G;
+    return nullptr;
+  };
+  for (int Pass = 0; Pass < 2; ++Pass) {
+    BlockEntry.clear();
+    BlockExit.clear();
+    int NextBase = 1;
+    for (MachineBasicBlock *B : Blocks) {
+      std::pair<int, int> Entry;
+      if (B == &MF.front()) {
+        Entry = {0, 0};
+      } else if (LoopHeaders.count(B)) {
+        Entry = {NextBase++, 0}; // per-iteration region
+      } else {
+        SmallVector<std::pair<int, int>, 4> PredExits;
+        bool AllKnown = true;
+        for (MachineBasicBlock *Pred : B->predecessors()) {
+          auto It = BlockExit.find(Pred);
+          if (It == BlockExit.end()) { AllKnown = false; break; }
+          PredExits.push_back(It->second);
+        }
+        if (AllKnown && PredExits.size() == 1) {
+          Entry = PredExits[0];
+        } else if (AllKnown && !PredExits.empty() && ContractOn) {
+          int Base = PredExits[0].first;
+          int MaxV = PredExits[0].second;
+          int MinV = PredExits[0].second;
+          bool SameBase = true;
+          for (auto &PE : PredExits) {
+            if (PE.first != Base) SameBase = false;
+            MaxV = std::max(MaxV, PE.second);
+            MinV = std::min(MinV, PE.second);
+          }
+          for (MachineBasicBlock *Pred : B->predecessors())
+            if (FallbackBlocks.count(Pred))
+              SameBase = false; // fallback expansion emits no pad
+          if (SameBase && MaxV - MinV <= 64) {
+            // Equalise shorter predecessor paths with PAD 14 nulls.
+            if (Pass == 0) {
+              size_t I = 0;
+              for (MachineBasicBlock *Pred : B->predecessors()) {
+                int Diff = MaxV - PredExits[I++].second;
+                if (Diff > 0 && Diff <= 64)
+                  Segments[lastSegOf(Pred)].StaPad += Diff;
+              }
+            }
+            Entry = {Base, MaxV};
+          } else {
+            Entry = {NextBase++, 0};
+          }
+        } else {
+          Entry = {NextBase++, 0};
+        }
+      }
+      BlockEntry[B] = Entry;
+      std::pair<int, int> Cursor = Entry;
+      for (Segment &S : Segments) {
+        if (S.MBB != B)
+          continue;
+        if (S.FirstInBlock) {
+          if (const GapRegion *G = gapBefore(S)) {
+            if (G->UnknownCount) Cursor = {NextBase++, 0};
+            else Cursor.second += G->StoreCount;
+          }
+        }
+        SegEntry[S.SegIdx] = Cursor;
+        Cursor.second += SegStores[S.SegIdx] + S.StaPad;
+        if (FallbackBlocks.count(B))
+          Cursor = {NextBase++, 0};
+        if (const GapRegion *G = gapAfter(S)) {
+          if (G->UnknownCount) Cursor = {NextBase++, 0};
+          else Cursor.second += G->StoreCount;
+        }
+      }
+      BlockExit[B] = Cursor;
+    }
+    if (Pass == 0 && ContractOn) {
+      // Latch equalisation: per-iteration STA count invariance.
+      for (LoopInfo &L : Loops) {
+        if (L.Latches.size() < 2)
+          continue;
+        int Base = BlockEntry[L.Header].first;
+        int MaxV = -1;
+        bool SameBase = true;
+        for (MachineBasicBlock *Latch : L.Latches) {
+          auto It = BlockExit.find(Latch);
+          if (It == BlockExit.end() || It->second.first != Base)
+            SameBase = false;
+          else
+            MaxV = std::max(MaxV, It->second.second);
+        }
+        for (MachineBasicBlock *Latch : L.Latches)
+          if (FallbackBlocks.count(Latch))
+            SameBase = false;
+        if (!SameBase || MaxV < 0)
+          continue;
+        for (MachineBasicBlock *Latch : L.Latches) {
+          int Diff = MaxV - BlockExit[Latch].second;
+          if (Diff > 0 && Diff <= 64)
+            Segments[lastSegOf(Latch)].StaPad += Diff;
+        }
+      }
+    }
+  }
+  for (MemOp &M : MemOps) {
+    if (FallbackBlocks.count(Segments[M.Seg].MBB)) {
+      M.StaBase = -1;
+      continue;
+    }
+    M.StaBase = SegEntry[M.Seg].first;
+    M.StaOff += SegEntry[M.Seg].second;
+  }
+
+  // Alias classes: may-alias connected components over known-base
+  // accesses. Unknown-address (escaping) stores are class 0, the
+  // global chain every chained load walks (dual walk k union 0).
+  // Frame-private slot stores take reserved class 15 at emission.
+  SmallVector<int, 32> Parent(MemOps.size());
+  for (int I = 0, E = MemOps.size(); I < E; ++I) Parent[I] = I;
+  std::function<int(int)> findRoot = [&](int X) {
+    return Parent[X] == X ? X : Parent[X] = findRoot(Parent[X]);
+  };
+  if (ContractOn) {
+    for (int I = 0, E = MemOps.size(); I < E; ++I) {
+      if (MemOps[I].Volatile || MemOps[I].P.Base == Prov::Unknown)
+        continue;
+      for (int J = I + 1; J < E; ++J) {
+        if (MemOps[J].Volatile || MemOps[J].P.Base == Prov::Unknown)
+          continue;
+        if (mayAliasProv(MemOps[I].P, MemOps[I].Bytes, MemOps[J].P,
+                         MemOps[J].Bytes)) {
+          int RI = findRoot(I), RJ = findRoot(J);
+          if (RI != RJ)
+            Parent[RI] = RJ; // bridging access merges classes
+        }
+      }
+    }
+    std::map<int, SmallVector<int, 8>> Comps;
+    for (int I = 0, E = MemOps.size(); I < E; ++I)
+      if (!MemOps[I].Volatile && MemOps[I].P.Base != Prov::Unknown)
+        Comps[findRoot(I)].push_back(I);
+    struct CompInfo { int Root, Stores, MinOrd; };
+    SmallVector<CompInfo, 16> CompList;
+    for (auto &KV : Comps) {
+      int Stores = 0, MinOrd = INT_MAX;
+      for (int I : KV.second) {
+        if (!MemOps[I].IsLoad) Stores++;
+        MinOrd = std::min(MinOrd, MemOps[I].Ordinal);
+      }
+      if (Stores > 0)
+        CompList.push_back({KV.first, Stores, MinOrd});
+    }
+    llvm::sort(CompList, [](const CompInfo &A, const CompInfo &B) {
+      if (A.Stores != B.Stores) return A.Stores > B.Stores;
+      return A.MinOrd < B.MinOrd;
+    });
+    std::map<int, int> CompClass;
+    for (int I = 0, E = CompList.size(); I < E; ++I) {
+      if (I < 14) {
+        CompClass[CompList[I].Root] = I + 1;
+        St.ClassesUsed++;
+      } else {
+        CompClass[CompList[I].Root] = 0; // overflow merges to 0
+        St.ClassOverflow += CompList[I].Stores;
+      }
+    }
+    for (int I = 0, E = MemOps.size(); I < E; ++I) {
+      if (MemOps[I].Volatile || MemOps[I].P.Base == Prov::Unknown)
+        MemOps[I].Class = 0;
+      else
+        MemOps[I].Class = CompClass[findRoot(I)];
+    }
+  }
+
+  // Ordering queries.
+  auto blockOf = [&](const MemOp &M) { return Segments[M.Seg].MBB; };
+  std::function<bool(const MemOp &, const MemOp &)> mayPrecede =
+      [&](const MemOp &S, const MemOp &L) {
+        if (&S == &L)
+          return inLoopBlock(blockOf(S)) &&
+                 Reach[blockOf(S)].count(blockOf(S)) > 0;
+        if (S.Seg == L.Seg) {
+          if (S.Ordinal < L.Ordinal)
+            return true;
+          return inLoopBlock(blockOf(S)) &&
+                 Reach[blockOf(S)].count(blockOf(S)) > 0;
+        }
+        if (blockOf(S) == blockOf(L)) {
+          if (S.Seg < L.Seg)
+            return true;
+          return inLoopBlock(blockOf(S)) &&
+                 Reach[blockOf(S)].count(blockOf(S)) > 0;
+        }
+        return Reach[blockOf(S)].count(blockOf(L)) > 0;
+      };
+  auto dominatesMem = [&](const MemOp &P, const MemOp &L) {
+    MachineBasicBlock *PB = blockOf(P), *LB = blockOf(L);
+    if (PB == LB) {
+      if (P.Seg != L.Seg)
+        return P.Seg < L.Seg;
+      return P.Ordinal < L.Ordinal;
+    }
+    auto It = Dom.find(LB);
+    return It != Dom.end() && It->second.count(PB) > 0;
+  };
+  std::function<bool(const MemOp &, const MemOp &, const MemOp &)>
+      mayBetween = [&](const MemOp &S, const MemOp &P, const MemOp &L) {
+        if (&S == &P)
+          return false;
+        if (S.Seg == P.Seg && S.Seg == L.Seg)
+          return P.Ordinal < S.Ordinal && S.Ordinal < L.Ordinal;
+        if (!mayPrecede(S, L))
+          return false;
+        if (dominatesMem(S, P) && dominatesMem(P, L))
+          return false; // shadowed before the producer
+        // S may execute after P (same iteration or a later one).
+        if (blockOf(P) == blockOf(S)) {
+          if (P.Seg < S.Seg || (P.Seg == S.Seg && P.Ordinal < S.Ordinal))
+            return true;
+          return inLoopBlock(blockOf(S)) &&
+                 Reach[blockOf(S)].count(blockOf(S)) > 0 &&
+                 mayPrecede(S, L);
+        }
+        return Reach[blockOf(P)].count(blockOf(S)) > 0;
+      };
+  auto gapMayPrecede = [&](const GapRegion &G, const MemOp &L) {
+    MachineBasicBlock *LB = blockOf(L);
+    if (G.Block == LB) {
+      if (G.Seg < L.Seg)
+        return true;
+      if (G.Seg == L.Seg && G.Pos == 0)
+        return true;
+      return inLoopBlock(LB) && Reach[LB].count(LB) > 0;
+    }
+    return Reach[G.Block].count(LB) > 0;
+  };
+  auto gapMayBetween = [&](const GapRegion &G, const MemOp &P,
+                           const MemOp &L) {
+    if (!gapMayPrecede(G, L))
+      return false;
+    if (G.Block == blockOf(P) &&
+        (G.Seg < P.Seg || (G.Seg == P.Seg && G.Pos == 0)) &&
+        dominatesMem(P, L))
+      return false;
+    if (G.Block == blockOf(P))
+      return true;
+    return Reach[blockOf(P)].count(G.Block) > 0;
+  };
+  auto mayAliasMem = [&](const MemOp &S, const MemOp &L) {
+    return mayAliasProv(S.P, S.Bytes, L.P, L.Bytes);
+  };
+  auto coversAll = [&](const MemOp &P, const MemOp &L) {
+    return P.P.Base != Prov::Unknown && P.P.Base == L.P.Base &&
+           P.P.OffKnown && L.P.OffKnown &&
+           ((P.P.Base == Prov::Frame && P.P.FI == L.P.FI) ||
+            (P.P.Base == Prov::Global && P.P.GV == L.P.GV)) &&
+           P.P.Off <= L.P.Off && P.P.Off + P.Bytes >= L.P.Off + L.Bytes;
+  };
+
+  // Store chain links: offset to the newest same-class store that
+  // dominates this store with no same-class store possibly between.
+  // No such predecessor: link 0 (truncated chain; a chained load may
+  // walk through only where its proof stops by full coverage or
+  // older-producer absence, checked per load below).
+  if (ContractOn) {
+    for (MemOp &S : MemOps) {
+      if (S.IsLoad || FallbackBlocks.count(Segments[S.Seg].MBB))
+        continue;
+      int Best = -1, BestOff = -1;
+      for (int I = 0, E = MemOps.size(); I < E; ++I) {
+        MemOp &P = MemOps[I];
+        if (P.IsLoad || &P == &S || P.Class != S.Class)
+          continue;
+        if (FallbackBlocks.count(Segments[P.Seg].MBB))
+          continue;
+        if (!dominatesMem(P, S))
+          continue;
+        if (P.StaBase < 0 || P.StaBase != S.StaBase)
+          continue;
+        int Dist = S.StaOff - P.StaOff;
+        if (Dist < 1 || Dist > 63)
+          continue;
+        bool Between = false;
+        for (MemOp &M : MemOps) {
+          if (M.IsLoad || &M == &P || &M == &S || M.Class != S.Class)
+            continue;
+          if (mayBetween(M, P, S)) { Between = true; break; }
+        }
+        if (Between)
+          continue;
+        if (P.StaOff > BestOff) { BestOff = P.StaOff; Best = I; }
+      }
+      if (Best >= 0) {
+        S.Link = S.StaOff - MemOps[Best].StaOff;
+        S.LinkTarget = Best;
+      }
+    }
+  }
+
+  // Reuse+offset chaining: consecutive same-kind descriptors in one
+  // segment (restart at block boundaries and at any intervening
+  // same-kind descriptor, slot/capture/publish included), same base,
+  // static offset difference in [-256, 255].
+  for (Segment &S : Segments) {
+    if (FallbackBlocks.count(S.MBB))
+      continue;
+    int PrevLoad = -2, PrevStore = -2; // MemOp idx, -2 = broken chain
+    int ChainLen = 0;
+    for (Ev &Event : SegEvents[S.SegIdx]) {
+      int &Prev = Event.Kind == 0 ? PrevLoad : PrevStore;
+      if (!Event.User) {
+        Prev = -2;
+        ChainLen = 0;
+        continue;
+      }
+      MemOp &M = MemOps[Event.Mem];
+      bool Reused = false;
+      if (Prev >= 0) {
+        MemOp &P = MemOps[Prev];
+        if (!M.Volatile && !P.Volatile &&
+            M.P.Base != Prov::Unknown && M.P.Base == P.P.Base &&
+            M.P.OffKnown && P.P.OffKnown &&
+            ((M.P.Base == Prov::Frame && M.P.FI == P.P.FI) ||
+             (M.P.Base == Prov::Global && M.P.GV == P.P.GV))) {
+          int64_t Diff = M.P.Off - P.P.Off;
+          if (Diff >= -256 && Diff <= 255) {
+            M.Reuse = true;
+            M.ReuseOff = int(Diff);
+            M.ReusePred = Prev;
+            Reused = true;
+            ChainLen++;
+            St.ReuseChainMax = std::max(St.ReuseChainMax, long(ChainLen));
+          }
+        }
+      }
+      if (!Reused)
+        ChainLen = 0;
+      Prev = Event.Mem;
+    }
+  }
+
+  // Mode selection per load.
+  if (ContractOn) {
+    for (MemOp &L : MemOps) {
+      if (!L.IsLoad || FallbackBlocks.count(Segments[L.Seg].MBB))
+        continue;
+      if (L.Volatile) {
+        St.DowngradeVolatile++;
+        continue; // unknown floor
+      }
+      bool Accessible = accessibleProv(L.P);
+      auto gapClobberPrecede = [&]() {
+        for (auto &G : Gaps)
+          if (G.MayStore && gapMayPrecede(G, L) && Accessible)
+            return true;
+        return false;
+      };
+      // Any gap store may precede: defeats chained regardless of
+      // accessibility, since the class-0 frontier may point at it.
+      auto gapStorePrecede = [&]() {
+        for (auto &G : Gaps)
+          if (G.MayStore && gapMayPrecede(G, L))
+            return true;
+        return false;
+      };
+      // Guaranteed: sole producer per byte, dep encodable.
+      int BestProd = -1, BestDep = INT_MAX;
+      bool DepOverflow = false;
+      for (int I = 0, E = MemOps.size(); I < E; ++I) {
+        MemOp &P = MemOps[I];
+        if (P.IsLoad || P.Volatile || !mayAliasMem(P, L))
+          continue;
+        if (FallbackBlocks.count(Segments[P.Seg].MBB))
+          continue;
+        if (!dominatesMem(P, L))
+          continue;
+        if (P.StaBase < 0 || P.StaBase != L.StaBase)
+          continue;
+        int Dep = (L.StaOff - 1) - P.StaOff;
+        if (Dep < 0)
+          continue;
+        if (Dep > 63) { DepOverflow = true; continue; }
+        bool Ok = true;
+        for (MemOp &S : MemOps) {
+          if (S.IsLoad || &S == &P)
+            continue;
+          if (mayBetween(S, P, L) && mayAliasMem(S, L)) {
+            Ok = false;
+            break;
+          }
+        }
+        if (!Ok)
+          continue;
+        for (auto &G : Gaps)
+          if (G.MayStore && gapMayBetween(G, P, L) && Accessible) {
+            Ok = false;
+            break;
+          }
+        if (!Ok)
+          continue;
+        if (!coversAll(P, L)) {
+          // Partial cover: uncovered bytes' producer must be memory
+          // itself (producer-identity contract). For an accessible
+          // object a caller store may be that producer, unprovable
+          // here; only a non-escaped frame object qualifies.
+          if (Accessible || L.P.Base != Prov::Frame)
+            Ok = false;
+          // Uncovered bytes need no older in-function producer.
+          for (MemOp &S : MemOps) {
+            if (S.IsLoad || &S == &P)
+              continue;
+            if (mayPrecede(S, L) && mayAliasMem(S, L) &&
+                !mayBetween(S, P, L) && !dominatesMem(S, P)) {
+              Ok = false;
+              break;
+            }
+            if (mayPrecede(S, L) && mayAliasMem(S, L) &&
+                dominatesMem(S, P)) {
+              Ok = false; // older producer of uncovered bytes
+              break;
+            }
+          }
+          if (Ok && gapClobberPrecede())
+            Ok = false;
+        }
+        if (Ok && Dep < BestDep) {
+          BestDep = Dep;
+          BestProd = I;
+        }
+      }
+      if (BestProd >= 0) {
+        L.Mode = 2;
+        L.Dep = BestDep;
+        L.Producer = BestProd;
+        continue;
+      }
+      // None: no in-function store can produce the bytes.
+      bool NoneOk = !gapClobberPrecede();
+      if (NoneOk)
+        for (MemOp &S : MemOps)
+          if (!S.IsLoad && mayPrecede(S, L) && mayAliasMem(S, L)) {
+            NoneOk = false;
+            break;
+          }
+      if (NoneOk) {
+        L.Mode = 0;
+        L.Dep = 0;
+        continue;
+      }
+      // Chained: dual merge-walk k union 0 must visit every possible
+      // producer until static full coverage or proven exhaustion.
+      int K = L.Class;
+      bool ChainOk = true;
+      // No gap/call/fallback unknown store may precede: its class-0
+      // chain position/link is outside the analysis.
+      if (gapStorePrecede())
+        ChainOk = false;
+      // A may-alias store in a class the walk does not visit (other
+      // nonzero class, or volatile) defeats the walk.
+      if (ChainOk)
+        for (MemOp &S : MemOps) {
+          if (S.IsLoad || !mayPrecede(S, L) || !mayAliasMem(S, L))
+            continue;
+          if (S.Volatile || (S.Class != K && S.Class != 0)) {
+            ChainOk = false;
+            break;
+          }
+        }
+      auto headOf = [&](int Class, int &Head) {
+        Head = -1;
+        bool AnyPrecede = false;
+        int BestOff = -1;
+        for (int I = 0, E = MemOps.size(); I < E; ++I) {
+          MemOp &S = MemOps[I];
+          if (S.IsLoad || S.Class != Class)
+            continue;
+          if (FallbackBlocks.count(Segments[S.Seg].MBB))
+            continue;
+          if (!mayPrecede(S, L))
+            continue;
+          AnyPrecede = true;
+          if (!dominatesMem(S, L))
+            continue;
+          if (S.StaBase < 0 || S.StaBase != L.StaBase)
+            continue;
+          bool Between = false;
+          for (MemOp &M : MemOps) {
+            if (M.IsLoad || &M == &S || M.Class != Class)
+              continue;
+            if (mayBetween(M, S, L)) { Between = true; break; }
+          }
+          if (Between)
+            continue;
+          if (S.StaOff > BestOff) { BestOff = S.StaOff; Head = I; }
+        }
+        // Frontier snapshot must be path-invariant: either a
+        // dominating head with nothing of its class between, or no
+        // store of the class may precede at all.
+        return Head >= 0 || !AnyPrecede;
+      };
+      int HeadK = -1, Head0 = -1;
+      if (ChainOk && K > 0 && !headOf(K, HeadK))
+        ChainOk = false;
+      if (ChainOk && !headOf(0, Head0))
+        ChainOk = false;
+      SmallVector<int, 8> Walk;
+      if (ChainOk) {
+        int Hk = HeadK, H0 = Head0;
+        unsigned Covered = 0;
+        unsigned Full = L.Bytes >= 8 ? 0xFFu : ((1u << L.Bytes) - 1);
+        // Known-cover mask from a visited store (same base, static
+        // offset); unknown-cover stores contribute nothing static.
+        auto coverMask = [&](const MemOp &S) -> unsigned {
+          if (S.P.Base == Prov::Unknown || S.P.Base != L.P.Base ||
+              !S.P.OffKnown || !L.P.OffKnown)
+            return 0;
+          if (S.P.Base == Prov::Frame && S.P.FI != L.P.FI)
+            return 0;
+          if (S.P.Base == Prov::Global && S.P.GV != L.P.GV)
+            return 0;
+          unsigned Mask = 0;
+          for (int B = 0; B < L.Bytes; ++B) {
+            int64_t Addr = L.P.Off + B;
+            if (Addr >= S.P.Off && Addr < S.P.Off + S.Bytes)
+              Mask |= 1u << B;
+          }
+          return Mask;
+        };
+        int Guard = 0;
+        while (Covered != Full && (Hk >= 0 || H0 >= 0) &&
+               Guard++ < 4096) {
+          int Pick;
+          if (Hk >= 0 && H0 >= 0)
+            Pick = MemOps[Hk].StaOff > MemOps[H0].StaOff ? Hk : H0;
+          else
+            Pick = Hk >= 0 ? Hk : H0;
+          Walk.push_back(Pick);
+          Covered |= coverMask(MemOps[Pick]);
+          int Next = MemOps[Pick].LinkTarget;
+          if (Pick == Hk) Hk = Next; else H0 = Next;
+          if (Next >= 0 &&
+              (MemOps[Next].StaBase != L.StaBase ||
+               MemOps[Next].StaOff >= MemOps[Pick].StaOff))
+            ChainOk = false;
+        }
+        if (ChainOk && Covered != Full && Accessible)
+          // Exhaustion leaves uncovered bytes to memory; for an
+          // accessible object a caller store may be their producer
+          // (producer-identity contract), so chained needs static
+          // full coverage there. Non-escaped frame objects may
+          // exhaust: no caller store can name them.
+          ChainOk = false;
+        if (ChainOk && Covered != Full) {
+          // Walk exhausted/truncated: every may-alias store that may
+          // precede must have been visited (previous-iteration
+          // instances of visited loop stores included).
+          for (int I = 0, E = MemOps.size(); I < E && ChainOk; ++I) {
+            MemOp &S = MemOps[I];
+            if (S.IsLoad || !mayPrecede(S, L) || !mayAliasMem(S, L))
+              continue;
+            bool Visited = llvm::is_contained(Walk, I);
+            if (Visited && inLoopBlock(blockOf(S)) &&
+                Reach[blockOf(S)].count(blockOf(S)) > 0 &&
+                blockOf(S) == blockOf(L))
+              Visited = false; // previous iteration not walked
+            if (!Visited)
+              ChainOk = false;
+          }
+        }
+      }
+      if (ChainOk) {
+        L.Mode = 3;
+        L.Dep = K;
+        L.Walk = Walk;
+        continue;
+      }
+      // Unknown floor, with downgrade reason accounting.
+      if (DepOverflow)
+        St.DowngradeDep++;
+      else if (gapClobberPrecede())
+        St.DowngradeCallGap++;
+      else if (L.Class == 0 && L.P.Base != Prov::Unknown &&
+               St.ClassOverflow > 0)
+        St.DowngradeClass++;
+      else if (K > 0 || HeadK >= 0 || Head0 >= 0)
+        St.DowngradeLink++;
+      else
+        St.DowngradeNoProof++;
+    }
+
+    // Conditional-load LDA equalisation (branch+PAD, section 5.3):
+    // a phi whose incoming value is a load result from one
+    // predecessor and a non-load value from another pads the other
+    // predecessor with a null load entry, so LDA/result counts stay
+    // path-invariant across the join.
+    for (PhiInfo &Phi : Phis) {
+      bool AnyLoad = false, AnyOther = false;
+      SmallVector<MachineBasicBlock *, 4> OtherPreds;
+      for (auto &In : Phi.Incoming) {
+        bool IsLoad = false;
+        auto It = CrossOfReg.find(In.first);
+        if (It != CrossOfReg.end() && Cross[It->second].ProducerSeg >= 0) {
+          Segment &PS = Segments[Cross[It->second].ProducerSeg];
+          int ProdNode =
+              PS.Values[Cross[It->second].ProducerVal].Producer;
+          IsLoad = ProdNode >= 0 && PS.Nodes[ProdNode].Kind == VK_LOAD;
+        }
+        if (IsLoad) AnyLoad = true;
+        else { AnyOther = true; OtherPreds.push_back(In.second); }
+      }
+      if (AnyLoad && AnyOther)
+        for (MachineBasicBlock *Pred : OtherPreds) {
+          Segments[lastSegOf(Pred)].LdaPad += 1;
+          St.CondLoadPads++;
+        }
+    }
+  }
+
+  // Contract re-walk validation: dep/link arithmetic must match STA
+  // offsets exactly; any inconsistency downgrades defensively.
+  for (MemOp &M : MemOps) {
+    if (!M.IsLoad && M.LinkTarget >= 0) {
+      MemOp &P = MemOps[M.LinkTarget];
+      if (P.StaBase != M.StaBase || M.StaOff - P.StaOff != M.Link) {
+        M.Link = 0;
+        M.LinkTarget = -1;
+        St.ContractCheckerRejected++;
+      }
+    }
+    if (M.IsLoad && M.Mode == 2) {
+      MemOp &P = MemOps[M.Producer];
+      if (P.StaBase != M.StaBase || (M.StaOff - 1) - P.StaOff != M.Dep) {
+        M.Mode = 1;
+        M.Dep = 0;
+        M.Producer = -1;
+        St.ContractCheckerRejected++;
+      }
+    }
+    if (M.IsLoad && M.Mode == 3) {
+      for (int W : M.Walk)
+        if (MemOps[W].StaBase != M.StaBase) {
+          M.Mode = 1;
+          M.Dep = 0;
+          M.Walk.clear();
+          St.ContractCheckerRejected++;
+          break;
+        }
+    }
+  }
+
+  // Write back to nodes.
+  for (MemOp &M : MemOps) {
+    Node &N = Segments[M.Seg].Nodes[M.Node];
+    N.Mode = M.Mode;
+    N.Dep = M.Dep;
+    N.StoreClass = M.Class;
+    N.StoreLink = M.Link;
+    N.Reuse = M.Reuse;
+    N.ReuseOffset = M.ReuseOff;
+    N.ReusePred = M.ReusePred >= 0 ? MemOps[M.ReusePred].Node : -1;
+    N.ProducerNode =
+        M.Producer >= 0 && MemOps[M.Producer].Seg == M.Seg
+            ? MemOps[M.Producer].Node
+            : -1;
+    N.WalkNodes.clear();
+    for (int W : M.Walk)
+      if (MemOps[W].Seg == M.Seg)
+        N.WalkNodes.push_back(MemOps[W].Node);
+    N.WalkLen = int(M.Walk.size());
+  }
+}
+
 namespace {
 
 // Allocator intent for one emitted instruction, checked by re-walking
@@ -2804,6 +4326,10 @@ struct Intent {
   int CaptureSlot = -1; // mailbox slot read (checker: before publishes)
   int PublishSlot = -1; // mailbox slot written (checker: descending)
   int PadHand = -1, PadCount = 0;
+  // Stage 4c contract intent for descriptor instructions.
+  int DescMode = -1, DescDep = 0, DescClass = -1, DescLink = 0;
+  bool DescReuse = false;
+  int DescOffset = 0, DescNode = -1, DescProducer = -1;
 };
 
 struct Emitter {
@@ -2823,6 +4349,8 @@ struct Emitter {
     int Hand = -1, HandWrite = -1, WindowDesc = -1, FibColour = -1;
   };
   SmallVector<Loc, 32> Locs;
+  int SeqPos = -1; // action index, for descriptor lead distance
+  std::map<int, int> DescSeqPos; // node idx -> descriptor action index
 
   Emitter(Allocator &A, Segment &S)
       : A(A), S(S), St(A.St), MBB(*S.MBB), It(S.Insert) {
@@ -3323,23 +4851,71 @@ struct Emitter {
     Intent In;
     In.DescId = N.Idx;
     In.DescIsLoad = N.Kind == VK_LOAD;
+    In.DescNode = N.Idx;
+    In.DescReuse = N.Reuse;
+    In.DescOffset = N.ReuseOffset;
+    DescSeqPos[N.Idx] = SeqPos;
     unsigned Bytes = unsigned(N.Aux & 0xFF);
     if (N.Kind == VK_LOAD) {
       int Kind = int((N.Aux >> 8) & 0xFF);
       In.DstValue = valIdx(N.Dst);
-      build(DAGGER::LDOP16, N.DL, In)
-          .addImm(sizeCode(Bytes)).addImm(1).addImm(0).addImm(Kind);
+      In.DescMode = N.Mode;
+      In.DescDep = N.Dep;
+      In.DescProducer = N.ProducerNode;
+      if (N.Mode == 0) St.ModeNone++;
+      else if (N.Mode == 2) St.ModeGuaranteed++;
+      else if (N.Mode == 3) St.ModeChained++;
+      else St.ModeUnknown++;
+      if (N.Mode == 2)
+        St.DepMax = std::max(St.DepMax, long(N.Dep));
+      if (N.Mode == 3) {
+        St.WalkMax = std::max(St.WalkMax, long(N.WalkLen));
+        St.WalkSum += N.WalkLen;
+      }
+      if (N.Reuse)
+        St.ReuseLoads++;
+      if (!N.Reuse && N.Dep == 0)
+        build(DAGGER::LDOP16, N.DL, In)
+            .addImm(sizeCode(Bytes)).addImm(N.Mode).addImm(0).addImm(Kind);
+      else
+        build(DAGGER::LDOPX, N.DL, In)
+            .addImm(sizeCode(Bytes)).addImm(N.Mode).addImm(0).addImm(Kind)
+            .addImm(N.Dep).addImm(N.Reuse ? 1 : 0).addImm(N.ReuseOffset);
       DescCounter++;
       Loc &L = Locs[In.DstValue];
       L.WindowDesc = DescCounter;
       L.HandWrite = -1;
     } else {
-      build(DAGGER::STOP16, N.DL, In)
-          .addImm(sizeCode(Bytes)).addImm(0).addImm(0);
+      In.DescClass = N.StoreClass;
+      In.DescLink = N.StoreLink;
+      if (N.StoreClass == 0) St.StoreClass0++;
+      else St.StoreClassN++;
+      if (N.Reuse)
+        St.ReuseStores++;
+      if (!N.Reuse && N.StoreLink <= 2)
+        build(DAGGER::STOP16, N.DL, In)
+            .addImm(sizeCode(Bytes)).addImm(N.StoreLink)
+            .addImm(N.StoreClass);
+      else
+        build(DAGGER::STOPX, N.DL, In)
+            .addImm(sizeCode(Bytes)).addImm(N.StoreClass)
+            .addImm(N.StoreLink).addImm(N.Reuse ? 1 : 0)
+            .addImm(N.ReuseOffset);
     }
   }
 
   void emitPhase(Node &N, int Hand) {
+    // Descriptor lead distance: actions between descriptor allocation
+    // and its (first) phase, the early-allocation metric of 5.1.
+    if (Hand == 13 || Hand == 14) {
+      auto It = DescSeqPos.find(N.Idx);
+      if (It != DescSeqPos.end()) {
+        long Lead = SeqPos - It->second;
+        St.DescLeadSum += Lead;
+        St.DescLeadMax = std::max(St.DescLeadMax, Lead);
+        St.DescLeadCount++;
+      }
+    }
     Register SrcReg = Hand == 15 ? N.Srcs[1] : N.Srcs[0];
     int Vi = valIdx(SrcReg);
     Loc &L = Locs[Vi];
@@ -3495,6 +5071,8 @@ struct Emitter {
     In.PadCount = Act.Count;
     build(DAGGER::PAD, DebugLoc(), In).addImm(Act.Hand).addImm(Act.Count);
     HandCounter[Act.Hand] += Act.Count;
+    if (Act.Hand == 13)
+      DescCounter += Act.Count; // null load entries occupy result slots
   }
 
   void emitRemat(Action &Act) {
@@ -3566,6 +5144,7 @@ struct Emitter {
   bool emit(SmallVector<Action, 128> &Seq) {
     bool Branched = false;
     for (Action &Act : Seq) {
+      SeqPos++;
       switch (Act.Ty) {
       case Action::NodeAct:
         if (S.Nodes[Act.Node].isBranch())
@@ -3671,6 +5250,7 @@ bool checkSegment(Emitter &E,
       Placement = int(MI->getOperand(0).getImm());
       Cursor = Placement;
     } else if (Op == DAGGER::LDOP16 || Op == DAGGER::STOP16 ||
+               Op == DAGGER::LDOPX || Op == DAGGER::STOPX ||
                Op == DAGGER::PAD || Op == DAGGER::BRNZ ||
                Op == DAGGER::JMP48) {
       Placement = -1;
@@ -3714,12 +5294,65 @@ bool checkSegment(Emitter &E,
       if (!checkSrc(Packed, SI, SrcPlacement))
         return false;
     }
-    // Descriptor / phase ordinal pairing.
-    if (Op == DAGGER::LDOP16) {
-      PhaseQueue[13].push_back(In.DescId);
+    // Contract field verification (stage 4c): encoded mode/dep/
+    // class/link/reuse/offset must match allocator intent exactly.
+    if (Op == DAGGER::LDOP16 || Op == DAGGER::LDOPX) {
+      if (int(MI->getOperand(1).getImm()) != In.DescMode ||
+          int(MI->getOperand(2).getImm()) != 0)
+        return false;
+      if (Op == DAGGER::LDOP16) {
+        if (In.DescReuse || In.DescDep != 0)
+          return false;
+      } else if (int(MI->getOperand(4).getImm()) != In.DescDep ||
+                 int(MI->getOperand(5).getImm()) != (In.DescReuse ? 1 : 0) ||
+                 int(MI->getOperand(6).getImm()) != In.DescOffset) {
+        return false;
+      }
+      if (In.DescMode == 0 || In.DescMode == 1) {
+        if (In.DescDep != 0)
+          return false; // dep MBZ for none/unknown
+      } else if (In.DescMode == 2) {
+        if (In.DescDep < 0 || In.DescDep > 63)
+          return false;
+      } else if (In.DescMode == 3) {
+        if (In.DescDep < 0 || In.DescDep > 15)
+          return false; // chained dep[3:0] class, dep[5:4] MBZ
+      } else {
+        return false;
+      }
+      if (In.DescReuse &&
+          (In.DescOffset < -256 || In.DescOffset > 255))
+        return false;
+    }
+    if (Op == DAGGER::STOP16 || Op == DAGGER::STOPX) {
+      if (In.DescClass < 0 || In.DescClass > 15 || In.DescLink < 0 ||
+          In.DescLink > 63)
+        return false;
+      if (Op == DAGGER::STOP16) {
+        if (In.DescReuse || In.DescLink > 2 ||
+            int(MI->getOperand(1).getImm()) != In.DescLink ||
+            int(MI->getOperand(2).getImm()) != In.DescClass)
+          return false;
+      } else if (int(MI->getOperand(1).getImm()) != In.DescClass ||
+                 int(MI->getOperand(2).getImm()) != In.DescLink ||
+                 int(MI->getOperand(3).getImm()) != (In.DescReuse ? 1 : 0) ||
+                 int(MI->getOperand(4).getImm()) != In.DescOffset) {
+        return false;
+      }
+      if (In.DescReuse &&
+          (In.DescOffset < -256 || In.DescOffset > 255))
+        return false;
+    }
+    // Descriptor / phase ordinal pairing. Reuse descriptors consume
+    // no address phase ordinal (section 7.5); PAD 13/14 null entries
+    // consume no phase ordinal either.
+    if (Op == DAGGER::LDOP16 || Op == DAGGER::LDOPX) {
+      if (!In.DescReuse)
+        PhaseQueue[13].push_back(In.DescId);
       Window.push_back(In.DstValue);
-    } else if (Op == DAGGER::STOP16) {
-      PhaseQueue[14].push_back(In.DescId);
+    } else if (Op == DAGGER::STOP16 || Op == DAGGER::STOPX) {
+      if (!In.DescReuse)
+        PhaseQueue[14].push_back(In.DescId);
       PhaseQueue[15].push_back(In.DescId);
     } else if (Op == DAGGER::LOAD_SLOT2 ||
                Op == DAGGER::LOAD_INCOMING2) {
@@ -3748,19 +5381,27 @@ bool checkSegment(Emitter &E,
       if ((Dst >> 4) != 2 || (Dst & 15) != In.PhaseHand)
         return false;
     }
-    // PAD: null writes advancing the hand frontier.
+    // PAD: null writes advancing the hand frontier. Hand 13 mints
+    // null load entries (result slots, no phase ordinal); hand 14
+    // mints null store pairs (STA/STD advance, no frontier update);
+    // hand 15 is illegal.
     if (Op == DAGGER::PAD) {
       int Hand = int(MI->getOperand(0).getImm());
       int Count = int(MI->getOperand(1).getImm());
-      if (Hand != In.PadHand || Count != In.PadCount || Hand >= 13)
+      if (Hand != In.PadHand || Count != In.PadCount || Hand == 15 ||
+          Count < 1 || Count > 31)
         return false;
       for (int I = 0; I < Count; ++I) {
-        HandStack[Hand].push_back(-1);
-        noteHandWrite(Hand);
+        if (Hand == 13)
+          Window.push_back(-1);
+        else if (Hand < 13) {
+          HandStack[Hand].push_back(-1);
+          noteHandWrite(Hand);
+        }
       }
     }
     // Destination write.
-    if (In.DstValue != -1 && Op != DAGGER::LDOP16 &&
+    if (In.DstValue != -1 && Op != DAGGER::LDOP16 && Op != DAGGER::LDOPX &&
         Op != DAGGER::LOAD_SLOT2 && Op != DAGGER::LOAD_INCOMING2) {
       if (Op == DAGGER::TAP_S) {
         int Hand = int(MI->getOperand(1).getImm());
@@ -4028,10 +5669,19 @@ void expandPhiEntryHome(Allocator &A, Segment &S, PhiInfo &Phi) {
   Store.addDef(Phi.Dst, RegState::Implicit);
 }
 
+// Stats is a plain struct of longs; segment schedule statistics are
+// accumulated separately and merged only for the chosen schedule.
+void mergeStats(Stats &Dst, const Stats &Src) {
+  long *D = reinterpret_cast<long *>(&Dst);
+  const long *S = reinterpret_cast<const long *>(&Src);
+  for (size_t I = 0; I < sizeof(Stats) / sizeof(long); ++I)
+    D[I] += S[I];
+}
+
 struct DAGGERAllocPass : public MachineFunctionPass {
   static char ID;
   DAGGERAllocPass() : MachineFunctionPass(ID) {}
-  StringRef getPassName() const override { return "DAGGER allocation 4b"; }
+  StringRef getPassName() const override { return "DAGGER allocation 4c"; }
   bool runOnMachineFunction(MachineFunction &MF) override;
 };
 char DAGGERAllocPass::ID = 0;
@@ -4066,6 +5716,9 @@ bool DAGGERAllocPass::runOnMachineFunction(MachineFunction &MF) {
       bool Ok = false;
       SmallVector<Action, 128> Seq;
       std::map<int, int> ExitDist;
+      SmallVector<int64_t, 64> DescOrder;
+      int MainStart = 0, MainEnd = 0, RelayHomed = 0;
+      Stats SegSt;
     };
     SmallVector<Plan, 32> Plans(A.Segments.size());
     int FailedSeg = -1;
@@ -4089,10 +5742,18 @@ bool DAGGERAllocPass::runOnMachineFunction(MachineFunction &MF) {
       }
       A.formFibers(S);
       A.assignHands(S);
-      Scheduler Sch(A, S);
+      Stats SegSt;
+      Scheduler Sch(A, S, SegSt);
       Plans[S.SegIdx].Ok = Sch.run();
       Plans[S.SegIdx].Seq = Sch.Seq;
       Plans[S.SegIdx].ExitDist = Sch.ExitDist;
+      Plans[S.SegIdx].MainStart = Sch.MainStart;
+      Plans[S.SegIdx].MainEnd = Sch.MainEnd;
+      Plans[S.SegIdx].RelayHomed = Sch.RelayHomed;
+      Plans[S.SegIdx].SegSt = SegSt;
+      for (int I = Sch.MainStart; I < Sch.MainEnd; ++I)
+        if (Sch.Seq[I].DescKey != 0)
+          Plans[S.SegIdx].DescOrder.push_back(Sch.Seq[I].DescKey);
       if (!Plans[S.SegIdx].Ok && FailedSeg < 0)
         FailedSeg = S.SegIdx;
     }
@@ -4150,6 +5811,116 @@ bool DAGGERAllocPass::runOnMachineFunction(MachineFunction &MF) {
       continue;
     }
 
+    // Stage 4c: contract analysis over the first schedules, then a
+    // second schedule per segment with phases placed by readiness
+    // under the fixed descriptor allocation order. Segments whose
+    // first schedule relay-homed a value keep that schedule (serial
+    // phases) with reuse phases removed: re-relaying could insert or
+    // remove a store descriptor the analysis counted.
+    if (!FunctionFallback) {
+      SmallVector<SmallVector<Action, 128>, 32> FirstSeqs;
+      SmallVector<int, 32> MainStarts, MainEnds;
+      for (Plan &Pl : Plans) {
+        FirstSeqs.push_back(Pl.Seq);
+        MainStarts.push_back(Pl.MainStart);
+        MainEnds.push_back(Pl.MainEnd);
+      }
+      A.analyzeContract(FirstSeqs, MainStarts, MainEnds, FunctionFallback);
+      int FailedSeg2 = -1;
+      for (Segment &S : A.Segments) {
+        if (FallbackBlocks.count(S.MBB))
+          continue;
+        Plan &Pl = Plans[S.SegIdx];
+        if (Pl.RelayHomed > 0) {
+          AttemptSt.PhaseRelaxSkipped++;
+          SmallVector<Action, 128> Seq;
+          for (Action &Act : Pl.Seq) {
+            if (Act.Ty == Action::PhaseAct &&
+                S.Nodes[Act.Node].Reuse &&
+                Act.PhaseHand ==
+                    (S.Nodes[Act.Node].Kind == VK_LOAD ? 13 : 14))
+              continue; // reuse consumes no address phase
+            Seq.push_back(Act);
+          }
+          // Equalisation pads before the branch action (or at end).
+          SmallVector<Action, 128> WithPads;
+          bool PadsDone = false;
+          auto appendPads = [&]() {
+            for (int HandCount : {14, 13}) {
+              int Count = HandCount == 14 ? S.StaPad : S.LdaPad;
+              while (Count > 0) {
+                int Chunk = std::min(Count, 31);
+                Action Pad;
+                Pad.Ty = Action::PadAct;
+                Pad.Hand = HandCount;
+                Pad.Count = Chunk;
+                WithPads.push_back(Pad);
+                if (HandCount == 14) {
+                  AttemptSt.StaPads++;
+                  AttemptSt.StaPadAmount += Chunk;
+                } else {
+                  AttemptSt.LdaPads++;
+                  AttemptSt.LdaPadAmount += Chunk;
+                }
+                Count -= Chunk;
+              }
+            }
+            PadsDone = true;
+          };
+          for (Action &Act : Seq) {
+            if (!PadsDone && Act.Ty == Action::NodeAct &&
+                S.Nodes[Act.Node].isBranch())
+              appendPads();
+            WithPads.push_back(Act);
+          }
+          if (!PadsDone)
+            appendPads();
+          Pl.Seq = WithPads;
+          mergeStats(AttemptSt, Pl.SegSt);
+          continue;
+        }
+        // Refresh phi live-out entry distances from second-schedule
+        // latch plans (segments are in RPO, latch before exit).
+        for (auto &Entry : S.EntryCVs) {
+          CrossVal &CV = A.Cross[Entry.first];
+          if (CV.PhiIdx < 0 || A.Phis[CV.PhiIdx].Block == S.MBB)
+            continue;
+          for (Segment &Pred : A.Segments) {
+            if (!llvm::is_contained(Pred.SuccSegs, S.SegIdx))
+              continue;
+            auto It = Plans[Pred.SegIdx].ExitDist.find(Entry.first);
+            if (It != Plans[Pred.SegIdx].ExitDist.end())
+              S.EntryDist[Entry.first] = It->second;
+          }
+        }
+        // Reset scheduling state on values for the second schedule.
+        for (Value &V : S.Values) {
+          V.Produced = false;
+          V.Readable = false;
+          V.HandWriteIdx = -1;
+          V.WindowDescIdx = -1;
+          V.Relays = 0;
+          V.Homed = false;
+          V.Hand = V.ExportHand;
+        }
+        Stats SegSt;
+        Scheduler Sch(A, S, SegSt, /*Relaxed=*/true, &Pl.DescOrder);
+        bool Ok = Sch.run();
+        if (!Ok) {
+          if (FailedSeg2 < 0)
+            FailedSeg2 = S.SegIdx;
+          continue;
+        }
+        Pl.Seq = Sch.Seq;
+        Pl.ExitDist = Sch.ExitDist;
+        mergeStats(AttemptSt, SegSt);
+      }
+      if (FailedSeg2 >= 0) {
+        escalate(FailedSeg2);
+        continue;
+      }
+    }
+
     // Emit allocated segments; expand fallback blocks memory-home.
     SmallVector<Emitter *, 32> Emitters(A.Segments.size(), nullptr);
     bool EmitOk = true;
@@ -4199,6 +5970,29 @@ bool DAGGERAllocPass::runOnMachineFunction(MachineFunction &MF) {
             if (Done)
               break;
           }
+        } else if (allocCorruptMode() == 3) {
+          // Corrupt one contract field: dep/class/link/reuse offset
+          // on an X-form descriptor, else the mode of a 16-bit load.
+          for (MachineInstr *MI : E->Emitted) {
+            unsigned Op = MI->getOpcode();
+            if (Op == DAGGER::LDOPX) {
+              MI->getOperand(4).setImm(MI->getOperand(4).getImm() + 1);
+              Corrupted = true;
+              break;
+            }
+            if (Op == DAGGER::STOPX) {
+              MI->getOperand(2).setImm(MI->getOperand(2).getImm() + 1);
+              Corrupted = true;
+              break;
+            }
+          }
+          if (!Corrupted)
+            for (MachineInstr *MI : E->Emitted)
+              if (MI->getOpcode() == DAGGER::LDOP16) {
+                MI->getOperand(1).setImm(2); // unknown -> guaranteed
+                Corrupted = true;
+                break;
+              }
         } else {
           SmallVector<MachineInstr *, 8> Phases;
           for (MachineInstr *MI : E->Emitted)
@@ -4394,7 +6188,37 @@ bool DAGGERAllocPass::runOnMachineFunction(MachineFunction &MF) {
              << " boundary_barrier=" << St.BoundaryBarrier
              << " boundary_reach=" << St.BoundaryReach
              << " boundary_phi=" << St.BoundaryPhi
-             << " boundary_other=" << St.BoundaryOther << "\n";
+             << " boundary_other=" << St.BoundaryOther
+             << " mode_none=" << St.ModeNone
+             << " mode_unknown=" << St.ModeUnknown
+             << " mode_guaranteed=" << St.ModeGuaranteed
+             << " mode_chained=" << St.ModeChained
+             << " store_class0=" << St.StoreClass0
+             << " store_classn=" << St.StoreClassN
+             << " classes_used=" << St.ClassesUsed
+             << " class_overflow=" << St.ClassOverflow
+             << " reuse_loads=" << St.ReuseLoads
+             << " reuse_stores=" << St.ReuseStores
+             << " reuse_chain_max=" << St.ReuseChainMax
+             << " dep_max=" << St.DepMax
+             << " walk_max=" << St.WalkMax
+             << " walk_sum=" << St.WalkSum
+             << " desc_lead_sum=" << St.DescLeadSum
+             << " desc_lead_max=" << St.DescLeadMax
+             << " desc_lead_count=" << St.DescLeadCount
+             << " sta_pads=" << St.StaPads
+             << " sta_pad_amount=" << St.StaPadAmount
+             << " lda_pads=" << St.LdaPads
+             << " lda_pad_amount=" << St.LdaPadAmount
+             << " cond_load_pads=" << St.CondLoadPads
+             << " phase_relax_skipped=" << St.PhaseRelaxSkipped
+             << " downgrade_noproof=" << St.DowngradeNoProof
+             << " downgrade_dep=" << St.DowngradeDep
+             << " downgrade_callgap=" << St.DowngradeCallGap
+             << " downgrade_link=" << St.DowngradeLink
+             << " downgrade_volatile=" << St.DowngradeVolatile
+             << " downgrade_class=" << St.DowngradeClass
+             << "\n";
     }
     break;
   }

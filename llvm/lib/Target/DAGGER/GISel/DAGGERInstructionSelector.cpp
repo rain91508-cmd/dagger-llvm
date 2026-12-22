@@ -1655,10 +1655,14 @@ bool DAGGERInstructionSelector::tryVirtualize(MachineInstr &MI) {
     if (Bytes > 8)
       return false;
     int Kind = Opcode == TargetOpcode::G_SEXTLOAD ? 0 : Bytes < 8 ? 1 : 0;
+    // Volatile / non-zero address space: contract barrier (stage 4c
+    // forces unknown mode, class 0, no reuse for these).
+    int64_t Barrier =
+        (MMO.isVolatile() || MMO.getAddrSpace() != 0) ? (int64_t(1) << 60) : 0;
     Register T = tmp();
     vop(VK_LOAD,
         int64_t(Bytes) | (int64_t(Kind) << 8) |
-            (int64_t(DescOrdinal[&MI]) << 16),
+            (int64_t(DescOrdinal[&MI]) << 16) | Barrier,
         0, T, {reg(1)});
     if (Opcode != TargetOpcode::G_SEXTLOAD && widthOf(reg(0)) < 64)
       finish(reg(0), T, widthOf(reg(0)));
@@ -1675,8 +1679,11 @@ bool DAGGERInstructionSelector::tryVirtualize(MachineInstr &MI) {
     unsigned Bytes = MMO.getSize().getValue();
     if (Bytes > 8)
       return false;
+    int64_t Barrier =
+        (MMO.isVolatile() || MMO.getAddrSpace() != 0) ? (int64_t(1) << 60) : 0;
     // G_STORE operands: value, address.
-    vop(VK_STORE, int64_t(Bytes) | (int64_t(DescOrdinal[&MI]) << 16), 0,
+    vop(VK_STORE,
+        int64_t(Bytes) | (int64_t(DescOrdinal[&MI]) << 16) | Barrier, 0,
         Register(), {reg(1), reg(0)});
     return true;
   }

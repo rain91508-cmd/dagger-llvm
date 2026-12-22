@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "DAGGERInstrInfo.h"
+#include "DAGGERAlloc.h"
 #include "DAGGERSubtarget.h"
 #include "DAGGERInstrBuilder.h"
 #include "MCTargetDesc/DAGGERMCTargetDesc.h"
@@ -109,9 +110,10 @@ bool llvm::expandDAGGERFramePseudo(MachineBasicBlock::iterator II) {
     emitPhase(MBB, II, DL, 13, srcHand(3, 0));
   };
   auto storeToSPOffset = [&](int64_t Off, int64_t Src) {
-    // h3 = SP + Off; stop.d class 0; >h14 = h3.0; >h15 = Src.
+    // h3 = SP + Off; stop.d frame class; >h14 = h3.0; >h15 = Src.
     emitAddImmToHand(MBB, II, DL, 3, SrcSp, Off);
-    emitStoreDesc(MBB, II, DL, 8);
+    emitStoreDesc(MBB, II, DL, 8,
+                  frameStoreClass(daggeralloc::contractEnabled()));
     emitPhase(MBB, II, DL, 14, srcHand(3, 0));
     emitPhase(MBB, II, DL, 15, Src);
   };
@@ -168,7 +170,8 @@ bool llvm::expandDAGGERFramePseudo(MachineBasicBlock::iterator II) {
         ValSrc = srcHand(2, 0);
       }
       emitAddImmToHand(MBB, II, DL, 3, SrcSp, Base + Done);
-      emitStoreDesc(MBB, II, DL, Chunk);
+      emitStoreDesc(MBB, II, DL, Chunk,
+                    frameStoreClass(daggeralloc::contractEnabled()));
       emitPhase(MBB, II, DL, 14, srcHand(3, 0));
       emitPhase(MBB, II, DL, 15, ValSrc);
       Done += Chunk;
@@ -213,7 +216,8 @@ bool llvm::expandDAGGERFramePseudo(MachineBasicBlock::iterator II) {
     int64_t Off = frameOffsetFromSP(MF, FI, MI.getOperand(1).getImm());
     int64_t Src = MI.getOperand(2).getImm();
     int64_t Abs = MI.getOperand(3).getImm();
-    emitStoreDesc(MBB, II, DL, 8);
+    emitStoreDesc(MBB, II, DL, 8,
+                  frameStoreClass(daggeralloc::contractEnabled()));
     // Data phase delta-0: allocator guarantees cursor == Abs here.
     emit(MBB, II, DL, DAGGER::ADDI32, {0, dstHand(15), Src, 0});
     if (Off >= -64 && Off <= 63)
@@ -270,7 +274,8 @@ bool llvm::expandDAGGERFramePseudo(MachineBasicBlock::iterator II) {
     int64_t Off = MI.getOperand(1).getImm();
     int64_t Src = MI.getOperand(2).getImm();
     int64_t Abs = MI.getOperand(3).getImm();
-    emitStoreDesc(MBB, II, DL, 8);
+    emitStoreDesc(MBB, II, DL, 8,
+                  frameStoreClass(daggeralloc::contractEnabled()));
     emit(MBB, II, DL, DAGGER::ADDI32, {0, dstHand(15), Src, 0});
     if (Off >= -64 && Off <= 63)
       emit(MBB, II, DL, DAGGER::ADDI32, {0, dstHand(3), SrcSp, Off});
