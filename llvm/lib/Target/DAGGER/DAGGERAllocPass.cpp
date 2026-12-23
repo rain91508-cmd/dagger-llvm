@@ -214,6 +214,7 @@ struct AllocLimits {
   int FibersCap = 32;
   int ReachMax = 31;    // max hand distance (hand 0: 27 current)
   int Remote = 1;       // 0 none, 1 hand-0 only, 2 any hand
+  int RemoteHands = 1;  // remote-readable count when Remote==2
   int Alias = 16;       // alias classes (frame = Alias-1)
   int Stream = 7;       // stream slots (region cap min(Stream,29))
   int ResultMax = 95;   // max load-result distance
@@ -235,6 +236,7 @@ const AllocLimits &lim() {
       A.FibersCap = E.Fibers;
       A.ReachMax = E.Reach - 1;
       A.Remote = E.Remote;
+      A.RemoteHands = E.RemoteHands;
       A.Alias = E.Alias;
       A.Stream = E.Stream;
       A.ResultMax = E.Result - 1;
@@ -244,6 +246,13 @@ const AllocLimits &lim() {
       A.Mailbox = E.Mailbox;
       for (int H = 16; H < E.Hands; ++H)
         A.FreeHands.push_back(H);
+      if (int(A.FreeHands.size()) > E.FreeHands)
+        A.FreeHands.resize(E.FreeHands);
+      for (int H : A.FreeHands)
+        if (H >= E.Hands)
+          report_fatal_error(
+              "dagger experimental encoding: freehands pool "
+              "exceeds hands limit");
       if (E.Mailbox > E.Reach)
         report_fatal_error(
             "dagger experimental encoding: mailbox exceeds reach "
@@ -261,6 +270,15 @@ int reachOfHand(int Hand) {
   // ReachMax (current-limits preset: 31, not the current 27 --
   // the recorded reach-knob inexactness).
   return !lim().Exp && Hand == 0 ? 27 : lim().ReachMax;
+}
+bool remoteReadableHand(int Hand) {
+  if (!lim().Exp) return Hand == 0;
+  ExpLimits E; E.Remote = lim().Remote; E.RemoteHands = lim().RemoteHands;
+  return remoteReadable(E, Hand);
+}
+bool anyRemoteReadableFreeHand() {
+  for (int H : lim().FreeHands) if (remoteReadableHand(H)) return true;
+  return false;
 }
 int streamCap() { return std::min(lim().Stream, 29); }
 
@@ -373,6 +391,7 @@ struct Value {
   bool ExitUse = false;    // exit establishment reads this value
   SmallVector<Register, 4> LiveOutRegs;
   bool NeedsExport = false;
+  bool CrossLaneExport = false;
   int ExportHand = -1; // assigned at hand assignment, never mutated
   int ExportLane = 0;  // lane of ExportHand (stage 4d)
   int Hand = -1;       // current location hand (relay updates)
@@ -1082,10 +1101,11 @@ struct Allocator {
     }
     // Chains consuming an invariant entry value inside a loop pin
     // to lane 0 (see feasible()).
-    if (inLoop(S.MBB) && lim().Remote != 2)
+    if (inLoop(S.MBB))
       for (Value &V : S.Values) {
         if (V.Producer != -3 || V.CrossIdx < 0 ||
-            !Cross[V.CrossIdx].Invariant)
+            !Cross[V.CrossIdx].Invariant ||
+            remoteReadableHand(Cross[V.CrossIdx].AgreedHand))
           continue;
         for (int C : V.Consumers)
           if (!S.Nodes[C].Dropped && S.Nodes[C].Chain >= 0)
@@ -1180,10 +1200,11 @@ struct Allocator {
       // Invariant entry values (h11/h12, lane 0) may not be consumed
       // cross-lane inside a loop: fork-export would move the value
       // location and force an in-loop establishment write.
-      if (inLoop(S.MBB) && lim().Remote != 2)
+      if (inLoop(S.MBB))
         for (Value &V : S.Values) {
           if (V.Producer != -3 || V.CrossIdx < 0 ||
-              !Cross[V.CrossIdx].Invariant)
+              !Cross[V.CrossIdx].Invariant ||
+              remoteReadableHand(Cross[V.CrossIdx].AgreedHand))
             continue;
           for (int C : V.Consumers) {
             Node &CN = S.Nodes[C];
@@ -1557,6 +1578,7 @@ struct Allocator {
                     Cross[V.CrossIdx].Res == CrossVal::HandRes;
       bool NonTailLiveOut = V.LiveOut && P.ChainSucc >= 0;
       V.NeedsExport = CrossFiber || NonTailLiveOut || HandCV || CrossLane;
+      V.CrossLaneExport = CrossLane;
       if (!V.NeedsExport)
         St.ChainLocal++;
       else
@@ -1566,7 +1588,8 @@ struct Allocator {
         V.ExportHand = Cross[V.CrossIdx].AgreedHand;
         V.Hand = V.ExportHand;
         V.HandLane = 0;
-      } else if (CrossLane && P.Kind != VK_CAPTURE && lim().Remote != 2) {
+      } else if (CrossLane && P.Kind != VK_CAPTURE &&
+                 !anyRemoteReadableFreeHand()) {
         V.ExportHand = 0; // producer lane hand 0: remote-readable
                           // (remote=2 exports to a free hand instead)
         V.Hand = 0;
@@ -1613,7 +1636,9 @@ struct Allocator {
             Cost++;
         Cost = Cost * 1024 +
                (Lane == 0 ? EntryPenalty[H] * 64 : 0) +
-               int(HandIntervals[Key].size());
+               int(HandIntervals[Key].size()) +
+               (S.Values[Vi].CrossLaneExport && !remoteReadableHand(H)
+                    ? 1 << 20 : 0);
         if (Cost < BestCost) {
           BestCost = Cost;
           BestHand = H;
@@ -4227,9 +4252,9 @@ struct Scheduler {
     int TargetLane = CurLane;
     bool ToHand0 = false;
     bool Import = false;
-    bool RemoteAny = lim().Remote == 2; // any hand remote-readable
+    bool RemoteAny = remoteReadableHand(V.Hand); // value remote-readable
     if (ConsLanes.size() == 1 && *ConsLanes.begin() != CurLane &&
-        (RemoteAny || V.Hand == 0 || V.HandWriteIdx < 0 ||
+        (RemoteAny || V.HandWriteIdx < 0 ||
          V.Producer == -3 ||
          (V.Producer >= 0 &&
           S.Nodes[V.Producer].Kind == VK_CAPTURE))) {
@@ -4237,7 +4262,7 @@ struct Scheduler {
       // when the value is remote-readable (hand 0, or any hand at
       // remote=2) or window/fiber resident; entry/capture values
       // fork-export first (below).
-      if (RemoteAny || V.Hand == 0 || V.HandWriteIdx < 0) {
+      if (RemoteAny || V.HandWriteIdx < 0) {
         TargetLane = *ConsLanes.begin();
         Import = true;
       } else {
@@ -4287,7 +4312,9 @@ struct Scheduler {
         }
         if (ExpiresOther)
           continue;
-        int Score = Pending * 1024 + HandCounter[TargetLane * 64 + H];
+        int Score = Pending * 1024 + HandCounter[TargetLane * 64 + H] +
+                    (ConsLanes.size() > 1 && !remoteReadableHand(H)
+                         ? 1 << 20 : 0);
         if (Score < BestScore) {
           BestScore = Score;
           BestHand = H;
@@ -4383,7 +4410,7 @@ struct Scheduler {
         Value &V = S.Values[Vi];
         if (V.Homed || V.HandWriteIdx < 0 || V.HandLane == ConsLane)
           continue;
-        if (V.Hand != 0 && lim().Remote != 2) {
+        if (!remoteReadableHand(V.Hand)) {
           // Entry/capture value on a lane-0 free/agreed hand:
           // fork-export to hand 0, then read remotely (or import
           // on a later consumer once exported). At remote=2 the
@@ -7336,7 +7363,7 @@ struct Emitter {
       St.MaxHandDist = std::max(St.MaxHandDist, long(Dist));
       St.MaxHand = std::max(St.MaxHand, long(L.Hand));
       if (L.HandLane != ConsLane) {
-        if ((lim().Remote != 2 && L.Hand != 0) || Dist < 0 ||
+        if (!remoteReadableHand(L.Hand) || Dist < 0 ||
             Dist > reachOfHand(L.Hand))
           Failed = true;
         SI.Kind = 4;
@@ -8385,7 +8412,7 @@ bool checkSegment(Emitter &E,
       if (SI.Kind == 4) {
         if (Placement >= 0 && Lane == laneOfColour(Placement))
           return false;
-        if (lim().Remote != 2 && Hand != 0)
+        if (!remoteReadableHand(Hand))
           return false;
       } else if (Placement >= 0 && Lane != laneOfColour(Placement)) {
         return false;

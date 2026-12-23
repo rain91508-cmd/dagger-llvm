@@ -62,6 +62,8 @@ const Knob Knobs[] = {
     {"dep", &ExpLimits::Dep, 0, 255, 63},
     {"link", &ExpLimits::Link, 0, 255, 63},
     {"offset", &ExpLimits::Offset, 0, 32768, 256},
+    {"remotehands", &ExpLimits::RemoteHands, 1, 28, 1},
+    {"freehands", &ExpLimits::FreeHands, 1, 25, 9},
 };
 
 [[noreturn]] void expFatal(const Twine &Msg) {

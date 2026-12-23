@@ -61,7 +61,22 @@ struct ExpLimits {
   int Dep = 255;
   int Link = 255;
   int Offset = 32768;
+  int RemoteHands = 28; // remote-readable hand count (order in AllocPass)
+  int FreeHands = 25;   // allocator free-hand pool size (allocator-only)
 };
+
+// Remote-readable hand order: hand 0, base free hands, invariant
+// h11/h12, then endpoint hands. remotehands=N admits first N.
+inline int remoteHandOrder(int Hand) {
+  static const int Order[] = {0,1,2,4,5,6,7,8,9,10,11,12,
+    16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31};
+  for (int I = 0; I < 28; ++I) if (Order[I] == Hand) return I;
+  return 99;
+}
+inline bool remoteReadable(const ExpLimits &L, int Hand) {
+  return (L.Remote == 2 && remoteHandOrder(Hand) < L.RemoteHands) ||
+         (L.Remote == 1 && Hand == 0);
+}
 
 // True when experimental emission/assembly/disassembly is selected.
 bool expEnabled();

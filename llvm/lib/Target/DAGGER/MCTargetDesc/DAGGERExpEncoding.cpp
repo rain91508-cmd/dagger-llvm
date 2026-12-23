@@ -452,7 +452,7 @@ std::optional<std::string> checkSrc(int64_t S, int PlaceLane) {
     if (Dist >= L.Reach)
       return "source distance >= reach limit";
     if (PlaceLane >= 0 && Lane != PlaceLane &&
-        !(L.Remote == 2 || (L.Remote == 1 && Hand == 0)))
+        !remoteReadable(L, Hand))
       return "remote source exceeds remote limit";
     break;
   case 1:
