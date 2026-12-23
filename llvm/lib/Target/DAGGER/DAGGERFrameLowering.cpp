@@ -35,16 +35,9 @@ static void emitAdjustSP(MachineBasicBlock &MBB,
   if (Imm == 0)
     return;
   if (Imm >= -32768 && Imm <= 32767) {
-    // Experimental dest=0 re-imposes the current destination rules
-    // and Sail rejects spec destinations there (the current ISA
-    // stack-adjust class has no wide-format form at dest=0), so
-    // adjust through the frame scratch hand + SETSP instead. The
-    // hand-only destination leaves the fiber register untouched,
-    // as the spec destination does.
-    if (expEnabled() && !expLimits().Dest) {
-      emit(MBB, It, DL, DAGGER::ADDI48, {0, dstHand(3), srcSp(), Imm});
-      emit(MBB, It, DL, DAGGER::SETSP, {srcHand(3, 0)});
-    } else if (Imm >= -64 && Imm <= 63)
+    // Stack adjust always uses the spec-SP form: dest=0 admits
+    // mode-4 spec SP, matching the current ISA addsp class.
+    if (Imm >= -64 && Imm <= 63)
       emit(MBB, It, DL, DAGGER::ADDI32, {0, dstSpecSP(), srcSp(), Imm});
     else
       emit(MBB, It, DL, DAGGER::ADDI48, {0, dstSpecSP(), srcSp(), Imm});

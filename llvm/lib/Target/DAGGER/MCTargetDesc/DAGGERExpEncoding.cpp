@@ -510,7 +510,9 @@ std::optional<std::string> checkDst(const Fields &F, int PlaceLane) {
     break;
   case 4:
   case 5:
-    if (!L.Dest)
+    // dest=0 still admits mode-4 spec SP (DstHand 1): the current
+    // ISA has the addsp spec-SP form.
+    if (!L.Dest && !(F.DstMode == 4 && F.DstHand == 1))
       return "spec destination exceeds dest limit";
     if (F.DstLaneValid)
       return "spec destination with destination lane";
