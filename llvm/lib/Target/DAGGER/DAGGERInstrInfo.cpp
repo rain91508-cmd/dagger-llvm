@@ -88,11 +88,13 @@ static void emitLiHand3(MachineBasicBlock &MBB,
   emit(MBB, It, DL, DAGGER::LI48,
        {Abs, dstHand(3), static_cast<int64_t>(static_cast<int16_t>(U >> 48))});
   for (int Shift = 32; Shift >= 0; Shift -= 16) {
-    emit(MBB, It, DL, DAGGER::SLLI32, {0, dstHand(3), srcHand(3, 0), 16});
+    emit(MBB, It, DL, DAGGER::SLLI32,
+         {0, dstHand(3), srcHandLane(laneOfColour(int(Abs)), 3, 0), 16});
     uint64_t Chunk = (U >> Shift) & 0xFFFF;
     if (Chunk)
       emit(MBB, It, DL, DAGGER::ORI48,
-           {Abs, dstHand(3), srcHand(3, 0), static_cast<int64_t>(Chunk)});
+           {Abs, dstHand(3), srcHandLane(laneOfColour(int(Abs)), 3, 0),
+            static_cast<int64_t>(Chunk)});
   }
 }
 
@@ -105,13 +107,13 @@ bool llvm::expandDAGGERFramePseudo(MachineBasicBlock::iterator II) {
 
   auto loadFromSPOffset = [&](int64_t Off) {
     // h3 = SP + Off; ldop.d unknown; >h13 = h3.0. Result in window.
-    emitAddImmToHand(MBB, II, DL, 3, SrcSp, Off);
+    emitAddImmToHand(MBB, II, DL, 3, srcSp(), Off);
     emitLoadDesc(MBB, II, DL, 8, /*kind se (D: no extension)*/ 0);
     emitPhase(MBB, II, DL, 13, srcHand(3, 0));
   };
   auto storeToSPOffset = [&](int64_t Off, int64_t Src) {
     // h3 = SP + Off; stop.d frame class; >h14 = h3.0; >h15 = Src.
-    emitAddImmToHand(MBB, II, DL, 3, SrcSp, Off);
+    emitAddImmToHand(MBB, II, DL, 3, srcSp(), Off);
     emitStoreDesc(MBB, II, DL, 8,
                   frameStoreClass(daggeralloc::contractEnabled()));
     emitPhase(MBB, II, DL, 14, srcHand(3, 0));
@@ -149,7 +151,7 @@ bool llvm::expandDAGGERFramePseudo(MachineBasicBlock::iterator II) {
   case DAGGER::ADDR_SLOT: {
     int FI = MI.getOperand(0).getIndex();
     int64_t Off = frameOffsetFromSP(MF, FI, MI.getOperand(1).getImm());
-    emitAddImmToHand(MBB, II, DL, 1, SrcSp, Off);
+    emitAddImmToHand(MBB, II, DL, 1, srcSp(), Off);
     break;
   }
   case DAGGER::STORE_BYTES: {
@@ -169,7 +171,7 @@ bool llvm::expandDAGGERFramePseudo(MachineBasicBlock::iterator II) {
         emitShiftImm(MBB, II, DL, DAGGER::SRLI32, 2, Src, int(Done * 8));
         ValSrc = srcHand(2, 0);
       }
-      emitAddImmToHand(MBB, II, DL, 3, SrcSp, Base + Done);
+      emitAddImmToHand(MBB, II, DL, 3, srcSp(), Base + Done);
       emitStoreDesc(MBB, II, DL, Chunk,
                     frameStoreClass(daggeralloc::contractEnabled()));
       emitPhase(MBB, II, DL, 14, srcHand(3, 0));
@@ -184,7 +186,7 @@ bool llvm::expandDAGGERFramePseudo(MachineBasicBlock::iterator II) {
     int64_t Named = MI.getOperand(1).getImm();
     int64_t Off = static_cast<int64_t>(MF.getFrameInfo().getStackSize()) -
                   64 + Named * 8;
-    emitAddImmToHand(MBB, II, DL, 1, SrcSp, Off);
+    emitAddImmToHand(MBB, II, DL, 1, srcSp(), Off);
     emitStoreDesc(MBB, II, DL, 8);
     emitPhase(MBB, II, DL, 14, srcHand(4, 0));
     emitPhase(MBB, II, DL, 15, srcHand(1, 0));
@@ -196,17 +198,19 @@ bool llvm::expandDAGGERFramePseudo(MachineBasicBlock::iterator II) {
     int FI = MI.getOperand(0).getIndex();
     int64_t Off = frameOffsetFromSP(MF, FI, MI.getOperand(1).getImm());
     int64_t Abs = MI.getOperand(2).getImm();
-    if (Off >= -64 && Off <= 63)
-      emit(MBB, II, DL, DAGGER::ADDI32, {0, dstHand(3), SrcSp, Off});
+    if (!expEnabled() && Off >= -64 && Off <= 63)
+      emit(MBB, II, DL, DAGGER::ADDI32, {0, dstHand(3), srcSp(), Off});
     else if (Off >= -32768 && Off <= 32767)
-      emit(MBB, II, DL, DAGGER::ADDI48, {Abs, dstHand(3), SrcSp, Off});
+      emit(MBB, II, DL, DAGGER::ADDI48, {Abs, dstHand(3), srcSp(), Off});
     else {
       emitLiHand3(MBB, II, DL, Abs, Off);
       emit(MBB, II, DL, DAGGER::ADD48,
-           {Abs, dstHand(3), srcHand(3, 0), SrcSp});
+           {Abs, dstHand(3), srcHandLane(laneOfColour(int(Abs)), 3, 0),
+            srcSp()});
     }
     emitLoadDesc(MBB, II, DL, 8, 0);
-    emitPhase(MBB, II, DL, 13, srcHand(3, 0));
+    emitPhaseAt(MBB, II, DL, Abs, 13,
+                srcHandLane(laneOfColour(int(Abs)), 3, 0));
     break;
   }
   case DAGGER::STORE_SLOT2: {
@@ -220,16 +224,18 @@ bool llvm::expandDAGGERFramePseudo(MachineBasicBlock::iterator II) {
                   frameStoreClass(daggeralloc::contractEnabled()));
     // Data phase delta-0: allocator guarantees cursor == Abs here.
     emit(MBB, II, DL, DAGGER::ADDI32, {0, dstHand(15), Src, 0});
-    if (Off >= -64 && Off <= 63)
-      emit(MBB, II, DL, DAGGER::ADDI32, {0, dstHand(3), SrcSp, Off});
+    if (!expEnabled() && Off >= -64 && Off <= 63)
+      emit(MBB, II, DL, DAGGER::ADDI32, {0, dstHand(3), srcSp(), Off});
     else if (Off >= -32768 && Off <= 32767)
-      emit(MBB, II, DL, DAGGER::ADDI48, {Abs, dstHand(3), SrcSp, Off});
+      emit(MBB, II, DL, DAGGER::ADDI48, {Abs, dstHand(3), srcSp(), Off});
     else {
       emitLiHand3(MBB, II, DL, Abs, Off);
       emit(MBB, II, DL, DAGGER::ADD48,
-           {Abs, dstHand(3), srcHand(3, 0), SrcSp});
+           {Abs, dstHand(3), srcHandLane(laneOfColour(int(Abs)), 3, 0),
+            srcSp()});
     }
-    emitPhase(MBB, II, DL, 14, srcHand(3, 0));
+    emitPhaseAt(MBB, II, DL, Abs, 14,
+                srcHandLane(laneOfColour(int(Abs)), 3, 0));
     break;
   }
   case DAGGER::ADDR_SLOT_DST: {
@@ -240,13 +246,30 @@ bool llvm::expandDAGGERFramePseudo(MachineBasicBlock::iterator II) {
     // Always exactly two destination writes (LI + ADD): the allocator
     // accounts hand distances before frame offsets are known, so the
     // expansion write count must not depend on the offset magnitude.
-    int Mode = int(Dst >> 4), Payload = int(Dst & 15);
+    // Destination decode is packing-dependent: current mode packs
+    // mode[5:4]|payload[3:0], experimental mode xDst (mode[2:0],
+    // hand[8:3]). The LI writes the fiber register iff the mode is
+    // fiber/dual (fiber+spec experimentally); otherwise the ADD
+    // reads the offset back from the destination hand in the
+    // placement lane.
+    bool Fiber;
+    int Payload;
+    if (expEnabled()) {
+      int Mode = xDstMode(Dst);
+      Fiber = Mode == 1 || Mode == 2 || Mode == 5;
+      Payload = xDstHand(Dst);
+    } else {
+      int Mode = int(Dst >> 4);
+      Fiber = Mode == 0 || Mode == 1;
+      Payload = int(Dst & 15);
+    }
     if (Off >= -(1LL << 25) && Off < (1LL << 25))
       emit(MBB, II, DL, DAGGER::LI48, {Abs, Dst, Off});
     else
       emit(MBB, II, DL, DAGGER::LI64, {Abs, Dst, Off});
-    int64_t Back = Mode == 0 ? SrcFib : srcHand(Payload, 0);
-    emit(MBB, II, DL, DAGGER::ADD48, {Abs, Dst, Back, SrcSp});
+    int64_t Back = Fiber ? srcFib()
+                         : srcHandLane(laneOfColour(int(Abs)), Payload, 0);
+    emit(MBB, II, DL, DAGGER::ADD48, {Abs, Dst, Back, srcSp()});
     break;
   }
   case DAGGER::LOAD_INCOMING2: {
@@ -255,17 +278,19 @@ bool llvm::expandDAGGERFramePseudo(MachineBasicBlock::iterator II) {
     int64_t Off = static_cast<int64_t>(MF.getFrameInfo().getStackSize()) +
                   MI.getOperand(1).getImm();
     int64_t Abs = MI.getOperand(2).getImm();
-    if (Off >= -64 && Off <= 63)
-      emit(MBB, II, DL, DAGGER::ADDI32, {0, dstHand(3), SrcSp, Off});
+    if (!expEnabled() && Off >= -64 && Off <= 63)
+      emit(MBB, II, DL, DAGGER::ADDI32, {0, dstHand(3), srcSp(), Off});
     else if (Off >= -32768 && Off <= 32767)
-      emit(MBB, II, DL, DAGGER::ADDI48, {Abs, dstHand(3), SrcSp, Off});
+      emit(MBB, II, DL, DAGGER::ADDI48, {Abs, dstHand(3), srcSp(), Off});
     else {
       emitLiHand3(MBB, II, DL, Abs, Off);
       emit(MBB, II, DL, DAGGER::ADD48,
-           {Abs, dstHand(3), srcHand(3, 0), SrcSp});
+           {Abs, dstHand(3), srcHandLane(laneOfColour(int(Abs)), 3, 0),
+            srcSp()});
     }
     emitLoadDesc(MBB, II, DL, 8, 0);
-    emitPhase(MBB, II, DL, 13, srcHand(3, 0));
+    emitPhaseAt(MBB, II, DL, Abs, 13,
+                srcHandLane(laneOfColour(int(Abs)), 3, 0));
     break;
   }
   case DAGGER::STORE_OUTGOING2: {
@@ -277,16 +302,18 @@ bool llvm::expandDAGGERFramePseudo(MachineBasicBlock::iterator II) {
     emitStoreDesc(MBB, II, DL, 8,
                   frameStoreClass(daggeralloc::contractEnabled()));
     emit(MBB, II, DL, DAGGER::ADDI32, {0, dstHand(15), Src, 0});
-    if (Off >= -64 && Off <= 63)
-      emit(MBB, II, DL, DAGGER::ADDI32, {0, dstHand(3), SrcSp, Off});
+    if (!expEnabled() && Off >= -64 && Off <= 63)
+      emit(MBB, II, DL, DAGGER::ADDI32, {0, dstHand(3), srcSp(), Off});
     else if (Off >= -32768 && Off <= 32767)
-      emit(MBB, II, DL, DAGGER::ADDI48, {Abs, dstHand(3), SrcSp, Off});
+      emit(MBB, II, DL, DAGGER::ADDI48, {Abs, dstHand(3), srcSp(), Off});
     else {
       emitLiHand3(MBB, II, DL, Abs, Off);
       emit(MBB, II, DL, DAGGER::ADD48,
-           {Abs, dstHand(3), srcHand(3, 0), SrcSp});
+           {Abs, dstHand(3), srcHandLane(laneOfColour(int(Abs)), 3, 0),
+            srcSp()});
     }
-    emitPhase(MBB, II, DL, 14, srcHand(3, 0));
+    emitPhaseAt(MBB, II, DL, Abs, 14,
+                srcHandLane(laneOfColour(int(Abs)), 3, 0));
     break;
   }
   default:

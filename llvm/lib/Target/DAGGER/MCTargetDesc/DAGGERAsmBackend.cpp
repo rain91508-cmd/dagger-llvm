@@ -12,6 +12,7 @@
 // call targets are errors, not widened sequences.
 //===----------------------------------------------------------------------===//
 
+#include "DAGGERExpConfig.h"
 #include "DAGGERFixupKinds.h"
 #include "DAGGERMCTargetDesc.h"
 #include "llvm/MC/MCAsmBackend.h"
@@ -46,6 +47,9 @@ const FixupSpec Specs[] = {
     {"fixup_dagger_li42", 22, 42, false, true},
     {"fixup_dagger_jmp24", 18, 24, false, true},
     {"fixup_dagger_callx32", 30, 32, false, true},
+    {"fixup_dagger_x_br32", 96, 32, false, true},
+    {"fixup_dagger_x_li64", 64, 64, false, true},
+    {"fixup_dagger_x_jmp32", 96, 32, false, true},
 };
 static_assert(std::size(Specs) == DAGGER::NumTargetFixupKinds,
               "fixup spec table out of sync");
@@ -76,6 +80,15 @@ public:
 
   bool writeNopData(raw_ostream &OS, uint64_t Count,
                     const MCSubtargetInfo *STI) const override {
+    if (dagger::expEnabled()) {
+      if (Count % 16 != 0)
+        return false;
+      // Experimental nop: x.pad 0, h1, 0 (op 14, dst_hand 1).
+      static const char XNop[16] = {0x0E, 0, 0, 0x01};
+      for (uint64_t I = 0; I < Count / 16; ++I)
+        OS.write(XNop, 16);
+      return true;
+    }
     if (Count % 2 != 0)
       return false;
     // Canonical nop: pad h1, 0 (isa-encoding.md section 8.3).
@@ -115,14 +128,17 @@ void DAGGERAsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
     }
     V /= 2;
   }
-  int64_t Lo = -(1LL << (S.Width - 1)), Hi = (1LL << (S.Width - 1)) - 1;
-  if (V < Lo || V > Hi) {
-    Ctx.reportError(Fixup.getLoc(), "fixup value out of range for field");
-    return;
+  if (S.Width < 64) {
+    int64_t Lo = -(1LL << (S.Width - 1)), Hi = (1LL << (S.Width - 1)) - 1;
+    if (V < Lo || V > Hi) {
+      Ctx.reportError(Fixup.getLoc(), "fixup value out of range for field");
+      return;
+    }
   }
-  uint64_t Bits = (static_cast<uint64_t>(V) &
-                   ((S.Width == 64) ? ~0ULL : ((1ULL << S.Width) - 1)))
-                  << S.BitPos;
+  unsigned __int128 Bits =
+      (unsigned __int128)(static_cast<uint64_t>(V) &
+                          ((S.Width == 64) ? ~0ULL : ((1ULL << S.Width) - 1)))
+      << S.BitPos;
   unsigned NumBytes = alignTo(S.BitPos + S.Width, 8) / 8;
   for (unsigned I = 0; I != NumBytes; ++I)
     Data[I] |= uint8_t((Bits >> (I * 8)) & 0xFF);

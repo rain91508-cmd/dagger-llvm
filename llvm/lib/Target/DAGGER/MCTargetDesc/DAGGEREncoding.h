@@ -27,6 +27,7 @@
 #ifndef LLVM_LIB_TARGET_DAGGER_MCTARGETDESC_DAGGERENCODING_H
 #define LLVM_LIB_TARGET_DAGGER_MCTARGETDESC_DAGGERENCODING_H
 
+#include "DAGGERExpConfig.h"
 #include "DAGGERMCTargetDesc.h"
 #include "llvm/ADT/StringRef.h"
 #include <cstdint>
@@ -84,18 +85,102 @@ inline const Form *formForOpcode(unsigned Opcode) {
   return nullptr;
 }
 
-// Source operand packing (section 1.1/1.2).
-constexpr int64_t packSrc(bool Remote, int HandOrLane, int Dist) {
+// Source operand packing (section 1.1/1.2). In experimental mode the
+// packed operand is the 20-bit X source field itself
+// (experimental-encoding.md section 2.1): kind[1:0], lane[5:2],
+// hand[11:6], dist[19:12]. packSrc keeps its current-ISA meaning at
+// call sites (local hand in the placement lane -- lane 0 for the
+// skeleton templates, the only packSrc callers that do not name a
+// lane; remote = producer lane hand 0); callers that know the source
+// lane use srcHandLane. Local hands 13-15 are the load-result window
+// in the current packing and become kind-1 result sources in X.
+constexpr int64_t xSrcRing(int Lane, int Hand, int Dist) {
+  return (int64_t(Dist) << 12) | (Hand << 6) | (Lane << 2) | 0;
+}
+constexpr int64_t xSrcResult(int Dist) { return (int64_t(Dist) << 12) | 1; }
+constexpr int64_t xSrcSpec(int Id) { return (int64_t(Id) << 12) | 2; }
+constexpr int64_t xSrcFiber(int Lane, int Fiber) {
+  return (int64_t(Fiber) << 12) | (Lane << 2) | 3;
+}
+inline int64_t packSrc(bool Remote, int HandOrLane, int Dist) {
+  if (expEnabled()) {
+    if (Remote)
+      return xSrcRing(HandOrLane, 0, Dist);
+    if (HandOrLane >= 13 && HandOrLane <= 15)
+      return xSrcResult((HandOrLane - 13) * 32 + Dist);
+    return xSrcRing(0, HandOrLane, Dist);
+  }
   return (Remote ? 1 << 9 : 0) | (HandOrLane << 5) | Dist;
 }
-constexpr int64_t packShort(int Hand, int Dist) { return (Hand << 3) | Dist; }
-constexpr int64_t SrcZero = packSrc(false, 0, 31);
-constexpr int64_t SrcFib = packSrc(false, 0, 30);
-constexpr int64_t SrcSp = packSrc(false, 0, 29);
-constexpr int64_t SrcLr = packSrc(false, 0, 28);
-// Destination packing (section 1.3): mode 0 FIBER, 1 DUAL, 2 HAND, 3 SPEC.
-constexpr int64_t DstFiber = 0;
-constexpr int64_t packDst(int Mode, int Payload) { return (Mode << 4) | Payload; }
+// Local hand source in a known lane (allocator emission).
+inline int64_t srcHandLane(int Lane, int Hand, int Dist) {
+  if (expEnabled()) {
+    if (Hand >= 13 && Hand <= 15)
+      return xSrcResult((Hand - 13) * 32 + Dist);
+    return xSrcRing(Lane, Hand, Dist);
+  }
+  return packSrc(false, Hand, Dist);
+}
+inline int64_t packShort(int Hand, int Dist) {
+  if (expEnabled())
+    return xSrcRing(0, Hand, Dist);
+  return (Hand << 3) | Dist;
+}
+// Special sources. X kind-2 ids: 0 LR, 1 SP, 2 fiber, 3 zero, 4 TLS,
+// 5 lane, 6 PC, 7 cursor.
+inline int64_t srcZero() {
+  return expEnabled() ? xSrcSpec(3) : packSrc(false, 0, 31);
+}
+inline int64_t srcFib() {
+  return expEnabled() ? xSrcSpec(2) : packSrc(false, 0, 30);
+}
+inline int64_t srcSp() {
+  return expEnabled() ? xSrcSpec(1) : packSrc(false, 0, 29);
+}
+inline int64_t srcLr() {
+  return expEnabled() ? xSrcSpec(0) : packSrc(false, 0, 28);
+}
+// Destination packing (section 1.3): mode 0 FIBER, 1 DUAL, 2 HAND,
+// 3 SPEC. In experimental mode the packed operand carries the X
+// destination fields: mode[2:0] (0 none, 1 fiber, 2 dual, 3 hand,
+// 4 spec, 5 fiber+spec), hand/spec[8:3], dst lane[12:9],
+// dst-lane-valid[13].
+constexpr int64_t xDst(int Mode, int Hand, int Lane, bool LaneValid) {
+  return Mode | (Hand << 3) | (Lane << 9) | (LaneValid ? 1 << 13 : 0);
+}
+inline int64_t packDst(int Mode, int Payload) {
+  if (expEnabled()) {
+    static const int XMode[] = {1, 2, 3, 4};
+    return xDst(XMode[Mode & 3], Payload, 0, false);
+  }
+  return (Mode << 4) | Payload;
+}
+inline int64_t dstFiber() { return packDst(0, 0); }
+inline int64_t dstSpecSP() { return packDst(3, 1); }
+// X destination field extraction (experimental packing only).
+constexpr int xDstMode(int64_t D) { return int(D) & 7; }
+constexpr int xDstHand(int64_t D) { return (int(D) >> 3) & 63; }
+constexpr int xDstLane(int64_t D) { return (int(D) >> 9) & 15; }
+constexpr bool xDstLaneValid(int64_t D) { return D & (1 << 13); }
+// Absolute placement ("colour") packing: lane<<5|fiber in the current
+// encoding (32 fibers), lane<<6|fiber in experimental mode (64).
+inline int colourOf(int Lane, int Fiber) {
+  return expEnabled() ? (Lane << 6) | Fiber : (Lane << 5) | Fiber;
+}
+inline int laneOfColour(int Colour) {
+  return expEnabled() ? Colour >> 6 : Colour >> 5;
+}
+inline int fiberOfColour(int Colour) {
+  return expEnabled() ? Colour & 63 : Colour & 31;
+}
+// Experimental placement operand tagging: 0..511 absolute colour,
+// 512+delta delta placement, -1 fiber-less (cursor context). Only
+// used where the X syntax names a placement the current form lacks
+// (branches, call, sys-src) and for delta placements of absolute
+// forms; compiler emission always names absolute colours.
+constexpr int64_t placeTagDelta(int Delta) { return 512 + Delta; }
+constexpr bool isDeltaTag(int64_t Tag) { return Tag >= 512; }
+constexpr int deltaOfTag(int64_t Tag) { return int(Tag) - 512; }
 
 // CSR map (section 7.9).
 struct CsrInfo {
@@ -166,7 +251,7 @@ validate(const Form &F, const int64_t *Ops, int LaneLimit) {
         // Only the stack-adjust class (section 7.2): ADDI32/48, payload SP,
         // src1 = sp. Operand layout for RI forms: [place, dst, src1, imm].
         bool IsAddi = F.Opcode == DAGGER::ADDI32 || F.Opcode == DAGGER::ADDI48;
-        if (!IsAddi || Payload != 1 || Ops[2] != SrcSp)
+        if (!IsAddi || Payload != 1 || Ops[2] != srcSp())
           return "SPEC destination outside stack-adjust class (illegal)";
       }
       break;

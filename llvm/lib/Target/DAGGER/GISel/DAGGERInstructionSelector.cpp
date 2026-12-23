@@ -254,7 +254,7 @@ bool DAGGERInstructionSelector::select(MachineInstr &MI) {
     if (Src.isVirtual()) {
       E.copyReg(Dst, Src);
     } else if (Src == DAGGER::SP || Src == DAGGER::LR) {
-      emitMoveToHand(MBB, It, DL, 1, Src == DAGGER::SP ? SrcSp : SrcLr);
+      emitMoveToHand(MBB, It, DL, 1, Src == DAGGER::SP ? srcSp() : srcLr());
       E.storeFromHand(Dst, 1);
     } else {
       return false;
@@ -478,7 +478,7 @@ bool DAGGERInstructionSelector::select(MachineInstr &MI) {
       break;
     case CmpInst::ICMP_NE:
       E.raw(DAGGER::SUB48, {0, dstDual(1), srcHand(1, 0), Src2});
-      E.raw(DAGGER::SLTU48, {0, dstDual(1), SrcZero, srcHand(1, 0)});
+      E.raw(DAGGER::SLTU48, {0, dstDual(1), srcZero(), srcHand(1, 0)});
       break;
     case CmpInst::ICMP_SLT:
     case CmpInst::ICMP_ULT:
@@ -866,7 +866,7 @@ bool DAGGERInstructionSelector::select(MachineInstr &MI) {
   case TargetOpcode::G_BR: {
     BuildMI(MBB, It, DL, MF.getSubtarget().getInstrInfo()->get(DAGGER::JMPX))
         .addImm(0)
-        .addImm(SrcZero)
+        .addImm(srcZero())
         .addMBB(MI.getOperand(0).getMBB());
     break;
   }
@@ -879,21 +879,21 @@ bool DAGGERInstructionSelector::select(MachineInstr &MI) {
     if (!FalseBB) {
       BuildMI(MBB, It, DL, MF.getSubtarget().getInstrInfo()->get(DAGGER::JMPX))
           .addImm(0)
-          .addImm(SrcZero)
+          .addImm(srcZero())
           .addMBB(TrueBB);
       break;
     }
     // Far branch: BRNZ over JMP.X to the false target, then
     // JMP.X to the true target. Layout-independent, always in range.
     E.loadSlot(reg(0));
-    E.raw(DAGGER::BRNZ, {srcWindow(), 6});
+    E.raw(DAGGER::BRNZ, {srcWindow(), branchSkipOffset()});
     BuildMI(MBB, It, DL, MF.getSubtarget().getInstrInfo()->get(DAGGER::JMPX))
         .addImm(0)
-        .addImm(SrcZero)
+        .addImm(srcZero())
         .addMBB(FalseBB);
     BuildMI(MBB, It, DL, MF.getSubtarget().getInstrInfo()->get(DAGGER::JMPX))
         .addImm(0)
-        .addImm(SrcZero)
+        .addImm(srcZero())
         .addMBB(TrueBB);
     break;
   }
@@ -1089,7 +1089,7 @@ bool DAGGERInstructionSelector::select(MachineInstr &MI) {
     } else {
       BuildMI(MBB, It, DL, MF.getSubtarget().getInstrInfo()->get(DAGGER::CALLX))
           .addImm(0)
-          .addImm(SrcZero)
+          .addImm(srcZero())
           .add(Callee);
     }
     emitSetf00(MBB, It, DL);
@@ -1233,7 +1233,7 @@ bool DAGGERInstructionSelector::tryVirtualize(MachineInstr &MI) {
     if (reg(1).isVirtual())
       vop(VK_COPY, 0, 0, reg(0), {reg(1)});
     else if (reg(1) == DAGGER::SP || reg(1) == DAGGER::LR)
-      vop(VK_RDSPEC, reg(1) == DAGGER::SP ? SrcSp : SrcLr, 0, reg(0), {});
+      vop(VK_RDSPEC, reg(1) == DAGGER::SP ? srcSp() : srcLr(), 0, reg(0), {});
     else
       return false;
     return true;

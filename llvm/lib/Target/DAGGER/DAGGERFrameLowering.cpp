@@ -16,6 +16,7 @@
 #include "DAGGERInstrBuilder.h"
 #include "DAGGERMachineFunctionInfo.h"
 #include "DAGGERSubtarget.h"
+#include "MCTargetDesc/DAGGERExpConfig.h"
 #include "MCTargetDesc/DAGGERMCTargetDesc.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -34,14 +35,23 @@ static void emitAdjustSP(MachineBasicBlock &MBB,
   if (Imm == 0)
     return;
   if (Imm >= -32768 && Imm <= 32767) {
-    if (Imm >= -64 && Imm <= 63)
-      emit(MBB, It, DL, DAGGER::ADDI32, {0, DstSpecSP, SrcSp, Imm});
+    // Experimental dest=0 re-imposes the current destination rules
+    // and Sail rejects spec destinations there (the current ISA
+    // stack-adjust class has no wide-format form at dest=0), so
+    // adjust through the frame scratch hand + SETSP instead. The
+    // hand-only destination leaves the fiber register untouched,
+    // as the spec destination does.
+    if (expEnabled() && !expLimits().Dest) {
+      emit(MBB, It, DL, DAGGER::ADDI48, {0, dstHand(3), srcSp(), Imm});
+      emit(MBB, It, DL, DAGGER::SETSP, {srcHand(3, 0)});
+    } else if (Imm >= -64 && Imm <= 63)
+      emit(MBB, It, DL, DAGGER::ADDI32, {0, dstSpecSP(), srcSp(), Imm});
     else
-      emit(MBB, It, DL, DAGGER::ADDI48, {0, DstSpecSP, SrcSp, Imm});
+      emit(MBB, It, DL, DAGGER::ADDI48, {0, dstSpecSP(), srcSp(), Imm});
     return;
   }
   emitLi(MBB, It, DL, 3, Imm);
-  emit(MBB, It, DL, DAGGER::ADD48, {0, dstDual(3), srcHand(3, 0), SrcSp});
+  emit(MBB, It, DL, DAGGER::ADD48, {0, dstDual(3), srcHand(3, 0), srcSp()});
   emit(MBB, It, DL, DAGGER::SETSP, {srcHand(3, 0)});
 }
 
@@ -84,11 +94,11 @@ void DAGGERFrameLowering::emitPrologue(MachineFunction &MF,
 
   if (Info->getLRSaveFI() >= 0) {
     int64_t Off = StackSize + MFI.getObjectOffset(Info->getLRSaveFI());
-    emitAddImmToHand(MBB, It, DL, 3, SrcSp, Off);
+    emitAddImmToHand(MBB, It, DL, 3, srcSp(), Off);
     emitStoreDesc(MBB, It, DL, 8,
                     frameStoreClass(daggeralloc::contractEnabled()));
     emitPhase(MBB, It, DL, 14, srcHand(3, 0));
-    emitPhase(MBB, It, DL, 15, SrcLr);
+    emitPhase(MBB, It, DL, 15, srcLr());
   }
 
   if (Info->isVarArg()) {
@@ -97,7 +107,7 @@ void DAGGERFrameLowering::emitPrologue(MachineFunction &MF,
     // mailbox at ABI distances.
     for (int I = 0; I < 8; ++I) {
       int64_t Off = StackSize - 64 + I * 8;
-      emitAddImmToHand(MBB, It, DL, 3, SrcSp, Off);
+      emitAddImmToHand(MBB, It, DL, 3, srcSp(), Off);
       emitStoreDesc(MBB, It, DL, 8,
                     frameStoreClass(daggeralloc::contractEnabled()));
       emitPhase(MBB, It, DL, 14, srcHand(3, 0));
@@ -124,7 +134,7 @@ void DAGGERFrameLowering::emitEpilogue(MachineFunction &MF,
 
   if (Info->getLRSaveFI() >= 0) {
     int64_t Off = StackSize + MFI.getObjectOffset(Info->getLRSaveFI());
-    emitAddImmToHand(MBB, It, DL, 3, SrcSp, Off);
+    emitAddImmToHand(MBB, It, DL, 3, srcSp(), Off);
     emitLoadDesc(MBB, It, DL, 8, /*kind se*/ 0);
     emitPhase(MBB, It, DL, 13, srcHand(3, 0));
     emit(MBB, It, DL, DAGGER::SETLR, {srcWindow()});

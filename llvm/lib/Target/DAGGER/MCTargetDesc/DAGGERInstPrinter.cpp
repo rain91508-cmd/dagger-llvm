@@ -19,6 +19,7 @@
 
 #include "DAGGERInstPrinter.h"
 #include "DAGGEREncoding.h"
+#include "DAGGERExpEncoding.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCExpr.h"
@@ -34,6 +35,9 @@ void DAGGERInstPrinter::printRegName(raw_ostream &O, MCRegister Reg) {
 
 std::pair<const char *, uint64_t>
 DAGGERInstPrinter::getMnemonic(const MCInst &MI) const {
+  if (expEnabled())
+    if (const char *M = xMnemonic(MI.getOpcode()))
+      return {M, 0};
   const Form *F = formForOpcode(MI.getOpcode());
   return {F ? F->Mnemonic : "<unknown>", 0};
 }
@@ -47,10 +51,10 @@ int64_t imm(const MCInst *MI, unsigned I) {
 }
 
 void printSrc(raw_ostream &O, int64_t S) {
-  if (S == SrcZero) { O << "zero"; return; }
-  if (S == SrcFib) { O << "fib"; return; }
-  if (S == SrcSp) { O << "sp"; return; }
-  if (S == SrcLr) { O << "lr"; return; }
+  if (S == srcZero()) { O << "zero"; return; }
+  if (S == srcFib()) { O << "fib"; return; }
+  if (S == srcSp()) { O << "sp"; return; }
+  if (S == srcLr()) { O << "lr"; return; }
   bool Remote = S & (1 << 9);
   int Field = (S >> 5) & 0xF, Dist = S & 0x1F;
   O << (Remote ? "L" : "h") << Field << "." << Dist;
@@ -129,6 +133,10 @@ void DAGGERInstPrinter::printInst(const MCInst *MI, uint64_t Address,
                                   StringRef Annot,
                                   const MCSubtargetInfo &STI,
                                   raw_ostream &O) {
+  if (expEnabled()) {
+    printInstExp(MI, Annot, O);
+    return;
+  }
   const Form *F = formForOpcode(MI->getOpcode());
   if (!F) {
     O << "<unknown>";
@@ -396,6 +404,454 @@ void DAGGERInstPrinter::printInst(const MCInst *MI, uint64_t Address,
     O << ", " << (imm(MI, 2) + 1);
     // Templates ride as extra operands when disassembled.
     for (unsigned I = 3; I < MI->getNumOperands(); ++I) {
+      uint64_t T = static_cast<uint64_t>(imm(MI, I));
+      O << "\n\t.pfdesc ";
+      if (!(T & 1)) {
+        if (T == 0)
+          O << "valid=0";
+        else
+          O << "raw=0x" << Twine::utohexstr(T);
+        continue;
+      }
+      int64_t Off = static_cast<int32_t>(T >> 32);
+      int64_t Count = (T >> 20) & 0xFFF;
+      int64_t Stride = static_cast<int16_t>((T >> 4) & 0xFFFF);
+      int64_t Form = (T >> 2) & 3;
+      O << "form=" << Form << ", stride=" << Stride;
+      if (Form == 1)
+        O << ", rows=" << (((Count >> 6) & 0x3F) + 1)
+          << ", rowlen=" << ((Count & 0x3F) + 1);
+      else
+        O << ", count=" << (Count + 1);
+      O << ", off=" << Off;
+      if (T & 2)
+        O << ", intent=rfo";
+    }
+    break;
+  }
+  }
+  printAnnotation(O, Annot);
+}
+
+
+//===----------------------------------------------------------------------===//
+// Experimental 128-bit syntax (docs/design/experimental-encoding.md):
+//   x.add @<lane>.<fiber>, &h<hand>[@<lane>], r<lane>.<hand>.<dist>, ...
+//   placement   @<lane>.<fiber> | @+<delta> | omitted (fiber-less)
+//   source      r<lane>.<hand>.<dist> | res<dist> | f<lane>.<fiber> |
+//               lr|sp|fib|zero|tls|lane|pc|cursor
+//   destination omitted = fiber, none, &h<n>[@<lane>] dual,
+//               >h<n>[@<lane>] hand, >lr|>sp|>fib|>tls spec,
+//               &lr|&sp|&fib|&tls fiber+spec
+// Printed form re-assembles to the same encoding under -dagger-exp.
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+void printXSrc(raw_ostream &O, int64_t S) {
+  int Kind = int(S) & 3;
+  int Lane = (int(S) >> 2) & 15;
+  int Hand = (int(S) >> 6) & 63;
+  int Dist = int(S >> 12) & 0xFF;
+  switch (Kind) {
+  case 0:
+    O << "r" << Lane << "." << Hand << "." << Dist;
+    break;
+  case 1:
+    O << "res" << Dist;
+    break;
+  case 2: {
+    static const char *Names[] = {"lr", "sp", "fib", "zero",
+                                  "tls", "lane", "pc", "cursor"};
+    O << (Dist <= 7 ? Names[Dist] : "zero");
+    break;
+  }
+  default:
+    O << "f" << Lane << "." << Dist;
+    break;
+  }
+}
+
+const char *specName(int Hand) {
+  switch (Hand) {
+  case 0: return "lr";
+  case 1: return "sp";
+  case 2: return "fib";
+  case 4: return "tls";
+  default: return "sp";
+  }
+}
+
+// Returns true if a destination token was printed.
+bool printXDst(raw_ostream &O, int64_t D) {
+  int Mode = xDstMode(D), Hand = xDstHand(D);
+  switch (Mode) {
+  case 0:
+    O << "none";
+    return true;
+  case 1:
+    return false;
+  case 2:
+  case 3:
+    O << (Mode == 2 ? "&h" : ">h") << Hand;
+    if (xDstLaneValid(D))
+      O << "@" << xDstLane(D);
+    return true;
+  case 4:
+    O << ">" << specName(Hand);
+    return true;
+  default:
+    O << "&" << specName(Hand);
+    return true;
+  }
+}
+
+struct XOps {
+  raw_ostream &O;
+  bool First = true;
+  explicit XOps(raw_ostream &O) : O(O) {}
+  void sep() {
+    O << (First ? " " : ", ");
+    First = false;
+  }
+  void tag(int64_t T) {
+    if (T < 0)
+      return;
+    sep();
+    if (isDeltaTag(T))
+      O << "@+" << deltaOfTag(T);
+    else
+      O << "@" << laneOfColour(int(T)) << "." << fiberOfColour(int(T));
+  }
+  void dst(int64_t D) {
+    // Peek: fiber destination prints nothing and takes no separator.
+    if (xDstMode(D) == 1)
+      return;
+    sep();
+    printXDst(O, D);
+  }
+  void src(int64_t S) {
+    sep();
+    printXSrc(O, S);
+  }
+  void num(int64_t V) {
+    sep();
+    O << V;
+  }
+};
+
+} // namespace
+
+void DAGGERInstPrinter::printInstExp(const MCInst *MI, StringRef Annot,
+                                     raw_ostream &O) {
+  unsigned Op = MI->getOpcode();
+  const Form *F = formForOpcode(Op);
+  Syntax Syn = F ? F->Syn : Syntax::RR48;
+  unsigned N = MI->getNumOperands();
+  auto printExprOp = [&](XOps &Ops, unsigned I) {
+    Ops.sep();
+    const MCOperand &MO = MI->getOperand(I);
+    if (MO.isExpr())
+      MAI.printExpr(O, *MO.getExpr());
+    else
+      O << MO.getImm();
+  };
+  auto printTargetOp = [&](XOps &Ops, unsigned I) {
+    Ops.sep();
+    const MCOperand &MO = MI->getOperand(I);
+    if (MO.isExpr())
+      MAI.printExpr(O, *MO.getExpr());
+    else if (MO.getImm() >= 0)
+      O << ".+" << MO.getImm(); // compiler skip offset, in bytes
+    else
+      O << ".-" << -MO.getImm();
+  };
+
+  if (Op == DAGGER::X_MADD || Op == DAGGER::X_CALLN) {
+    O << xMnemonic(Op);
+    XOps Ops(O);
+    Ops.tag(imm(MI, 0));
+    if (Op == DAGGER::X_MADD) {
+      Ops.dst(imm(MI, 1));
+      Ops.src(imm(MI, 2));
+      Ops.src(imm(MI, 3));
+      Ops.src(imm(MI, 4));
+    } else {
+      printTargetOp(Ops, 1);
+    }
+    if (!Ops.First)
+      O << "";
+    printAnnotation(O, Annot);
+    return;
+  }
+
+  switch (Syn) {
+  case Syntax::Setf:
+    O << "x.setf " << laneOfColour(int(imm(MI, 0))) << "."
+      << fiberOfColour(int(imm(MI, 0)));
+    break;
+  case Syntax::Pad:
+    O << "x.pad " << (imm(MI, 0) >> 6) << ", h" << (imm(MI, 0) & 63)
+      << ", " << imm(MI, 1);
+    break;
+  case Syntax::Ldop16:
+  case Syntax::LdopX: {
+    O << "x.ldop." << sizeName(imm(MI, 0)) << "." << kindName(imm(MI, 3))
+      << "." << modeName(imm(MI, 1));
+    Bracket B(O);
+    if (imm(MI, 2))
+      B.addKV("stream", imm(MI, 2));
+    if (Syn == Syntax::LdopX) {
+      if (imm(MI, 1) == 2 && imm(MI, 4))
+        B.addKV("dep", imm(MI, 4));
+      if (imm(MI, 1) == 3 && imm(MI, 4))
+        B.addKV("class", imm(MI, 4));
+      if (imm(MI, 5)) {
+        B.add("reuse");
+        if (imm(MI, 6))
+          B.addKV("off", imm(MI, 6));
+      }
+    }
+    B.done();
+    break;
+  }
+  case Syntax::Stop16:
+  case Syntax::StopX: {
+    O << "x.stop." << sizeName(imm(MI, 0));
+    Bracket B(O);
+    int64_t Class = Syn == Syntax::Stop16 ? imm(MI, 2) : imm(MI, 1);
+    int64_t Link = Syn == Syntax::Stop16 ? imm(MI, 1) : imm(MI, 2);
+    if (Class)
+      B.addKV("class", Class);
+    if (Link)
+      B.addKV("link", Link);
+    if (Syn == Syntax::StopX && imm(MI, 3)) {
+      B.add("reuse");
+      if (imm(MI, 4))
+        B.addKV("off", imm(MI, 4));
+    }
+    B.done();
+    break;
+  }
+  case Syntax::Chain: {
+    O << xMnemonic(Op);
+    XOps Ops(O);
+    if (N >= 3) {
+      Ops.tag(imm(MI, 0));
+      Ops.dst(imm(MI, 1));
+      Ops.num(imm(MI, 2));
+    } else {
+      Ops.tag(placeTagDelta(int(imm(MI, 0))));
+      Ops.num(imm(MI, 1));
+    }
+    break;
+  }
+  case Syntax::Brs: {
+    O << xMnemonic(Op);
+    XOps Ops(O);
+    Ops.tag(imm(MI, 0));
+    printTargetOp(Ops, 1);
+    break;
+  }
+  case Syntax::TapS: {
+    O << "x.tap";
+    XOps Ops(O);
+    if (N >= 3) {
+      Ops.tag(imm(MI, 0));
+      Ops.dst(imm(MI, 1));
+      Ops.src(imm(MI, 2));
+    } else {
+      Ops.tag(placeTagDelta(int(imm(MI, 0))));
+      Ops.dst(packDst(1, int(imm(MI, 1))));
+      Ops.src(srcFib());
+    }
+    break;
+  }
+  case Syntax::Rdspec: {
+    O << xMnemonic(Op);
+    XOps Ops(O);
+    if (N >= 2) {
+      Ops.tag(imm(MI, 0));
+      Ops.dst(imm(MI, 1));
+    } else {
+      Ops.tag(placeTagDelta(int(imm(MI, 0))));
+    }
+    break;
+  }
+  case Syntax::SysNone:
+  case Syntax::Fence: {
+    O << xMnemonic(Op);
+    if (N >= 1 && imm(MI, 0) >= 0) {
+      XOps Ops(O);
+      Ops.tag(imm(MI, 0));
+    }
+    break;
+  }
+  case Syntax::PushPop:
+    O << xMnemonic(Op) << " " << (imm(MI, 0) - F->Aux);
+    break;
+  case Syntax::RR32:
+  case Syntax::RI32: {
+    O << xMnemonic(Op);
+    XOps Ops(O);
+    Ops.tag(placeTagDelta(int(imm(MI, 0))));
+    Ops.dst(imm(MI, 1));
+    Ops.src(imm(MI, 2));
+    if (Syn == Syntax::RR32)
+      Ops.src(imm(MI, 3));
+    else
+      Ops.num(imm(MI, 3));
+    break;
+  }
+  case Syntax::Br32: {
+    O << xMnemonic(Op);
+    XOps Ops(O);
+    if (N >= 3) {
+      Ops.tag(imm(MI, 0));
+      Ops.src(imm(MI, 1));
+      printTargetOp(Ops, 2);
+    } else {
+      Ops.src(imm(MI, 0));
+      printTargetOp(Ops, 1);
+    }
+    break;
+  }
+  case Syntax::Call32: {
+    O << "x.call";
+    XOps Ops(O);
+    if (N >= 2) {
+      Ops.tag(imm(MI, 0));
+      printTargetOp(Ops, 1);
+    } else {
+      printTargetOp(Ops, 0);
+    }
+    break;
+  }
+  case Syntax::RR48:
+  case Syntax::RI48:
+  case Syntax::FPArith:
+  case Syntax::FPArith1:
+  case Syntax::FPChain:
+  case Syntax::FPMisc:
+  case Syntax::FPMisc1:
+  case Syntax::RR3: {
+    O << xMnemonic(Op);
+    if (Syn == Syntax::FPArith || Syn == Syntax::FPArith1 ||
+        Syn == Syntax::FPChain)
+      O << rmName(imm(MI, 4));
+    XOps Ops(O);
+    Ops.tag(imm(MI, 0));
+    Ops.dst(imm(MI, 1));
+    Ops.src(imm(MI, 2));
+    if (Syn == Syntax::RI48)
+      Ops.num(imm(MI, 3));
+    else if (Syn != Syntax::FPArith1 && Syn != Syntax::FPMisc1)
+      Ops.src(imm(MI, 3));
+    if (Syn == Syntax::RR3)
+      Ops.src(imm(MI, 4));
+    break;
+  }
+  case Syntax::BrCmp: {
+    O << xMnemonic(Op);
+    XOps Ops(O);
+    Ops.tag(imm(MI, 0));
+    Ops.src(imm(MI, 1));
+    Ops.src(imm(MI, 2));
+    printTargetOp(Ops, 3);
+    break;
+  }
+  case Syntax::Jmp48: {
+    O << xMnemonic(Op);
+    XOps Ops(O);
+    if (N >= 3) {
+      Ops.tag(imm(MI, 0));
+      Ops.src(imm(MI, 1));
+      printExprOp(Ops, 2);
+    } else {
+      Ops.src(imm(MI, 0));
+      printExprOp(Ops, 1);
+    }
+    break;
+  }
+  case Syntax::Li: {
+    O << "x.li";
+    XOps Ops(O);
+    Ops.tag(imm(MI, 0));
+    Ops.dst(imm(MI, 1));
+    printExprOp(Ops, 2);
+    break;
+  }
+  case Syntax::Pfconf: {
+    O << "x.pfconf";
+    XOps Ops(O);
+    Ops.tag(imm(MI, 0));
+    Ops.num(imm(MI, 1));
+    Ops.src(imm(MI, 2));
+    O << ", form=" << imm(MI, 3) << ", stride=" << imm(MI, 4);
+    int64_t Count = imm(MI, 5);
+    if (imm(MI, 3) == 1 && Count < 4096)
+      O << ", rows=" << (((Count >> 6) & 0x3F) + 1)
+        << ", rowlen=" << ((Count & 0x3F) + 1);
+    else if (imm(MI, 3) == 1)
+      O << ", countfield=" << Count;
+    else
+      O << ", count=" << (Count + 1);
+    if (imm(MI, 6))
+      O << ", intent=rfo";
+    break;
+  }
+  case Syntax::CallX: {
+    O << xMnemonic(Op);
+    XOps Ops(O);
+    Ops.tag(imm(MI, 0));
+    Ops.src(imm(MI, 1));
+    printExprOp(Ops, 2);
+    break;
+  }
+  case Syntax::SysSrc: {
+    O << xMnemonic(Op);
+    XOps Ops(O);
+    if (N >= 2) {
+      Ops.tag(imm(MI, 0));
+      Ops.src(imm(MI, 1));
+    } else {
+      Ops.src(imm(MI, 0));
+    }
+    break;
+  }
+  case Syntax::Rdcsr: {
+    O << "x.rdcsr";
+    XOps Ops(O);
+    Ops.tag(imm(MI, 0));
+    int64_t Csr = N >= 3 ? imm(MI, 2) : imm(MI, 1);
+    if (N >= 3)
+      Ops.dst(imm(MI, 1));
+    Ops.sep();
+    if (const CsrInfo *C = csrByAddr(Csr))
+      O << C->Name;
+    else
+      O << Csr;
+    break;
+  }
+  case Syntax::Wrcsr: {
+    O << "x.wrcsr";
+    XOps Ops(O);
+    Ops.tag(imm(MI, 0));
+    Ops.sep();
+    if (const CsrInfo *C = csrByAddr(imm(MI, 1)))
+      O << C->Name;
+    else
+      O << imm(MI, 1);
+    Ops.src(imm(MI, 2));
+    break;
+  }
+  case Syntax::Ldesc: {
+    O << "x.ldesc";
+    XOps Ops(O);
+    Ops.tag(imm(MI, 0));
+    Ops.src(imm(MI, 1));
+    Ops.num(imm(MI, 2) + 1);
+    for (unsigned I = 3; I < N; ++I) {
       uint64_t T = static_cast<uint64_t>(imm(MI, I));
       O << "\n\t.pfdesc ";
       if (!(T & 1)) {

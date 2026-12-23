@@ -18,3 +18,10 @@ ELF_RELOC(R_DAGGER_LI26,        9)
 ELF_RELOC(R_DAGGER_LI42,        10)
 ELF_RELOC(R_DAGGER_JMP24,       11)
 ELF_RELOC(R_DAGGER_CALLX32,     12)
+// Experimental 128-bit encoding fields: BR32_PCREL holds the byte
+// offset S + A - P at bits [127:96]; LI64 holds S + A at bits
+// [127:64]; JMP32 holds the absolute byte offset S + A at bits
+// [127:96].
+ELF_RELOC(R_DAGGER_X_BR32_PCREL, 13)
+ELF_RELOC(R_DAGGER_X_LI64,       14)
+ELF_RELOC(R_DAGGER_X_JMP32,      15)

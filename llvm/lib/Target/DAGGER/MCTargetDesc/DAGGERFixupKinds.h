@@ -26,6 +26,11 @@ enum Fixups {
   // Byte-offset fields added to a source operand (JMP48 / CALL.X).
   fixup_dagger_jmp24,
   fixup_dagger_callx32,
+  // Experimental 128-bit fields: branch/call byte offset at bit 96
+  // (PC-relative), LI imm64 at bit 64, jump byte offset at bit 96.
+  fixup_dagger_x_br32,
+  fixup_dagger_x_li64,
+  fixup_dagger_x_jmp32,
 
   LastTargetFixupKind,
   NumTargetFixupKinds = LastTargetFixupKind - FirstTargetFixupKind

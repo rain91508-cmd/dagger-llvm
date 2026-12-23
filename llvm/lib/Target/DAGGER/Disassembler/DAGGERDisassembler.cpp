@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "MCTargetDesc/DAGGEREncoding.h"
+#include "MCTargetDesc/DAGGERExpEncoding.h"
 #include "MCTargetDesc/DAGGERMCTargetDesc.h"
 #include "TargetInfo/DAGGERTargetInfo.h"
 #include "llvm/MC/MCContext.h"
@@ -48,6 +49,9 @@ MCDisassembler::DecodeStatus DAGGERDisassembler::getInstruction(
     MCInst &Instr, uint64_t &Size, ArrayRef<uint8_t> Bytes, uint64_t Address,
     raw_ostream &CStream) const {
   Size = 0;
+  if (expEnabled())
+    return xDecode(Instr, Size, Bytes, Address, getContext()) ? Success
+                                                               : Fail;
   if (Bytes.size() < 2)
     return Fail;
   uint16_t Parcel0 = support::endian::read16le(Bytes.data());

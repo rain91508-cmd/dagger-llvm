@@ -45,6 +45,7 @@ RelExpr DAGGER::getRelExpr(RelType type, const Symbol &s,
   case R_DAGGER_BR14_PCREL:
   case R_DAGGER_BR15_PCREL:
   case R_DAGGER_CALL26_PCREL:
+  case R_DAGGER_X_BR32_PCREL:
     return R_PC;
   default:
     return R_ABS;
@@ -56,7 +57,7 @@ RelExpr DAGGER::getRelExpr(RelType type, const Symbol &s,
 static void insertField(uint8_t *loc, unsigned BitPos, unsigned Width,
                         uint64_t Value) {
   uint64_t Mask = (Width == 64) ? ~0ULL : ((1ULL << Width) - 1);
-  uint64_t Bits = (Value & Mask) << BitPos;
+  unsigned __int128 Bits = (unsigned __int128)(Value & Mask) << BitPos;
   unsigned FirstByte = BitPos / 8;
   unsigned LastByte = (BitPos + Width + 7) / 8;
   for (unsigned I = FirstByte; I < LastByte; ++I) {
@@ -66,7 +67,8 @@ static void insertField(uint8_t *loc, unsigned BitPos, unsigned Width,
       if (Bit >= BitPos && Bit < BitPos + Width)
         FieldMask |= 1 << B;
     }
-    loc[I] = (loc[I] & ~FieldMask) | uint8_t((Bits >> (I * 8)) & FieldMask);
+    loc[I] = (loc[I] & ~FieldMask) |
+             uint8_t(uint64_t(Bits >> (I * 8)) & FieldMask);
   }
 }
 
@@ -126,6 +128,18 @@ void DAGGER::relocate(uint8_t *loc, const Relocation &rel,
   case R_DAGGER_CALLX32:
     checkInt(ctx, loc, static_cast<int64_t>(val), 32, rel);
     insertField(loc, 30, 32, val);
+    break;
+  // Experimental 128-bit fields (byte offsets, not parcels).
+  case R_DAGGER_X_BR32_PCREL:
+    checkInt(ctx, loc, static_cast<int64_t>(val), 32, rel);
+    insertField(loc, 96, 32, val);
+    break;
+  case R_DAGGER_X_LI64:
+    insertField(loc, 64, 64, val);
+    break;
+  case R_DAGGER_X_JMP32:
+    checkInt(ctx, loc, static_cast<int64_t>(val), 32, rel);
+    insertField(loc, 96, 32, val);
     break;
   default:
     Err(ctx) << getErrorLoc(ctx, loc) << "unrecognized relocation " << rel.type;

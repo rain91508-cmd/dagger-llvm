@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "DAGGEREncoding.h"
+#include "DAGGERExpEncoding.h"
 #include "DAGGERFixupKinds.h"
 #include "DAGGERMCTargetDesc.h"
 #include "llvm/MC/MCCodeEmitter.h"
@@ -17,6 +18,7 @@
 #include "llvm/MC/MCInstrInfo.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/Support/EndianStream.h"
+#include "llvm/Support/ErrorHandling.h"
 
 using namespace llvm;
 using namespace llvm::dagger;
@@ -65,6 +67,33 @@ bool isPCRel(const Field &Fd) { return Fd.Kind == FieldKind::Target; }
 void DAGGERMCCodeEmitter::encodeInstruction(
     const MCInst &MI, SmallVectorImpl<char> &CB,
     SmallVectorImpl<MCFixup> &Fixups, const MCSubtargetInfo &STI) const {
+  if (expEnabled()) {
+    // Experimental 128-bit encoding: validate against the active
+    // limits so compiler emission fails loudly instead of producing
+    // trapping code (the assembler parser reports the same checks
+    // with source locations).
+    if (auto Err = validateX(MI))
+      report_fatal_error(Twine("dagger experimental emission: ") + *Err);
+    XEncoded E = xEncode(MI);
+    if (E.Fix != XFixup::None) {
+      unsigned Kind = E.Fix == XFixup::Br32   ? DAGGER::fixup_dagger_x_br32
+                      : E.Fix == XFixup::Li64 ? DAGGER::fixup_dagger_x_li64
+                                              : DAGGER::fixup_dagger_x_jmp32;
+      Fixups.push_back(MCFixup::create(
+          0, MI.getOperand(E.FixOperand).getExpr(), MCFixupKind(Kind),
+          E.Fix == XFixup::Br32));
+    }
+    support::endian::write(CB, E.Lo, llvm::endianness::little);
+    support::endian::write(CB, E.Hi, llvm::endianness::little);
+    const Form *F = formForOpcode(MI.getOpcode());
+    if (F && F->Syn == Syntax::Ldesc) {
+      for (unsigned I = 3; I < MI.getNumOperands(); ++I) {
+        uint64_t T = static_cast<uint64_t>(MI.getOperand(I).getImm());
+        support::endian::write(CB, T, llvm::endianness::little);
+      }
+    }
+    return;
+  }
   const Form *F = formForOpcode(MI.getOpcode());
   assert(F && "unknown DAGGER opcode");
   uint64_t Bits = F->Fixed;

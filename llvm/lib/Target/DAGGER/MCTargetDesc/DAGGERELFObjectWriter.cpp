@@ -41,6 +41,9 @@ protected:
     case DAGGER::fixup_dagger_li42: return ELF::R_DAGGER_LI42;
     case DAGGER::fixup_dagger_jmp24: return ELF::R_DAGGER_JMP24;
     case DAGGER::fixup_dagger_callx32: return ELF::R_DAGGER_CALLX32;
+    case DAGGER::fixup_dagger_x_br32: return ELF::R_DAGGER_X_BR32_PCREL;
+    case DAGGER::fixup_dagger_x_li64: return ELF::R_DAGGER_X_LI64;
+    case DAGGER::fixup_dagger_x_jmp32: return ELF::R_DAGGER_X_JMP32;
     default:
       llvm_unreachable("invalid DAGGER fixup kind");
     }

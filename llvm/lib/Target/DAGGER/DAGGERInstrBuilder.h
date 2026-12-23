@@ -36,8 +36,7 @@ using namespace dagger;
 inline int64_t srcHand(int Hand, int Dist) { return packSrc(false, Hand, Dist); }
 inline int64_t dstDual(int Hand) { return packDst(1, Hand); }
 inline int64_t dstHand(int Hand) { return packDst(2, Hand); }
-inline constexpr int64_t DstFiber = 0;
-inline constexpr int64_t DstSpecSP = (3 << 4) | 1;
+// dstFiber()/dstSpecSP() come from DAGGEREncoding.h (mode-aware).
 // Load-result window, most recent result.
 inline int64_t srcWindow() { return srcHand(13, 0); }
 
@@ -58,10 +57,19 @@ inline void emitSetf00(MachineBasicBlock &MBB, MachineBasicBlock::iterator It,
   emit(MBB, It, DL, DAGGER::SETF, {0});
 }
 
-// addi dst, src, imm with the narrowest RI form; imm must fit imm16.
+// addi dst, src, imm with the narrowest RI form; imm must fit imm16
+// (imm32 in experimental mode; placement is delta-0 cursor
+// context in both modes -- the wide form must not re-base to
+// lane 0 fiber 0, which breaks pseudo expansions running at a
+// non-zero-lane cursor).
 inline void emitAddi(MachineBasicBlock &MBB, MachineBasicBlock::iterator It,
                      const DebugLoc &DL, int64_t Dst, int64_t Src,
                      int64_t Imm) {
+  if (expEnabled()) {
+    emit(MBB, It, DL, DAGGER::ADDI48,
+         {placeTagDelta(0), Dst, Src, Imm});
+    return;
+  }
   if (Imm >= -64 && Imm <= 63)
     emit(MBB, It, DL, DAGGER::ADDI32, {0, Dst, Src, Imm});
   else if (Imm >= -32768 && Imm <= 32767)
@@ -83,16 +91,35 @@ inline void emitPhase(MachineBasicBlock &MBB, MachineBasicBlock::iterator It,
   emitAddi(MBB, It, DL, dstHand(Hand), Src, 0);
 }
 
+// Phase write at an explicit absolute placement (allocator slot
+// pseudos at a non-zero lane): Src must already name the source
+// lane (srcHandLane), since experimental ring sources are
+// lane-explicit where current sources are placement-local.
+inline void emitPhaseAt(MachineBasicBlock &MBB,
+                        MachineBasicBlock::iterator It,
+                        const DebugLoc &DL, int64_t Abs, int Hand,
+                        int64_t Src) {
+  if (expEnabled())
+    emit(MBB, It, DL, DAGGER::ADDI48, {Abs, dstHand(Hand), Src, 0});
+  else
+    emitPhase(MBB, It, DL, Hand, Src);
+}
+
 // Load immediate into a DUAL hand destination, any 64-bit value.
 inline void emitLi(MachineBasicBlock &MBB, MachineBasicBlock::iterator It,
                    const DebugLoc &DL, int Hand, int64_t Val) {
   int64_t Dst = dstDual(Hand);
+  if (expEnabled()) {
+    // One LI with the full imm64; no chunk synthesis.
+    emit(MBB, It, DL, DAGGER::LI64, {placeTagDelta(0), Dst, Val});
+    return;
+  }
   if (Val >= -(1LL << 25) && Val < (1LL << 25)) {
     emit(MBB, It, DL, DAGGER::LI48, {0, Dst, Val});
     return;
   }
   if (Val >= -(1LL << 41) && Val < (1LL << 41)) {
-    emit(MBB, It, DL, DAGGER::LI64, {0, Dst, Val});
+    emit(MBB, It, DL, DAGGER::LI64, {placeTagDelta(0), Dst, Val});
     return;
   }
   // Chunk synthesis: top 16 bits, then shift/or 16-bit chunks.
@@ -115,18 +142,32 @@ inline void emitAddImmToHand(MachineBasicBlock &MBB,
                              MachineBasicBlock::iterator It,
                              const DebugLoc &DL, int Hand, int64_t Src,
                              int64_t Imm) {
+  if (expEnabled() && Imm >= INT32_MIN && Imm <= INT32_MAX) {
+    emitAddi(MBB, It, DL, dstDual(Hand), Src, Imm);
+    return;
+  }
   if (Imm >= -32768 && Imm <= 32767) {
     emitAddi(MBB, It, DL, dstDual(Hand), Src, Imm);
     return;
   }
   emitLi(MBB, It, DL, Hand, Imm);
-  emit(MBB, It, DL, DAGGER::ADD48, {0, dstDual(Hand), srcHand(Hand, 0), Src});
+  emit(MBB, It, DL, DAGGER::ADD48,
+       {expEnabled() ? placeTagDelta(0) : 0, dstDual(Hand),
+        srcHand(Hand, 0), Src});
 }
 
-// Shift-immediate into a DUAL hand: Op32 is SLLI32/SRLI32/SRAI32.
+// Shift-immediate into a DUAL hand: Op32 is SLLI32/SRLI32/SRAI32
+// (the absolute 48 form in experimental mode).
 inline void emitShiftImm(MachineBasicBlock &MBB,
                          MachineBasicBlock::iterator It, const DebugLoc &DL,
                          unsigned Op32, int Hand, int64_t Src, int Amt) {
+  if (expEnabled()) {
+    unsigned Op48 = Op32 == DAGGER::SLLI32   ? DAGGER::SLLI48
+                    : Op32 == DAGGER::SRLI32 ? DAGGER::SRLI48
+                                             : DAGGER::SRAI48;
+    emit(MBB, It, DL, Op48, {placeTagDelta(0), dstDual(Hand), Src, Amt});
+    return;
+  }
   emit(MBB, It, DL, Op32, {0, dstDual(Hand), Src, Amt});
 }
 
@@ -179,7 +220,16 @@ inline void emitStoreDesc(MachineBasicBlock &MBB,
 // chained load ever walks them. Only under contract selection; the
 // -dagger-alloc=off baseline and contract-off bisection keep the
 // ruling 37 class 0 byte-for-byte.
-inline int frameStoreClass(bool ContractOn) { return ContractOn ? 15 : 0; }
+inline int frameStoreClass(bool ContractOn) {
+  if (!ContractOn)
+    return 0;
+  return expEnabled() ? expLimits().Alias - 1 : 15;
+}
+
+// BRNZ skip distance over the following JMPX: 6 parcels in the
+// current encoding (BRNZ 4B + JMPX 8B), 32 bytes in experimental
+// mode (two 16B instructions; X branch offsets are bytes).
+inline int64_t branchSkipOffset() { return expEnabled() ? 32 : 6; }
 
 } // namespace daggeremit
 } // namespace llvm

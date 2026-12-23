@@ -181,3 +181,20 @@ def STORE_OUTGOING2 : DAGGERPseudo<(outs),
     "store_outgoing2"> {
   let mayStore = 1;
 }
+
+// Experimental-encoding-only operation (128-bit format, op RR funct
+// MADD): no current-encoding form exists, so it carries its own
+// opcode; every other experimental operation reuses the current
+// form opcode naming the same operation. Operands: placement tag,
+// destination, three X-packed sources (DAGGERExpEncoding.h).
+def X_MADD : DAGGERInst<16, (outs), (ins i64imm:$op0, i64imm:$op1,
+    i64imm:$op2, i64imm:$op3, i64imm:$op4), "x.madd"> {
+  let hasSideEffects = 1;
+}
+
+// Experimental no-link CALL (funct 0); CALL32 is the linking form.
+// Operands: placement tag, target.
+def X_CALLN : DAGGERInst<16, (outs), (ins i64imm:$op0, i64imm:$op1),
+    "x.calln"> {
+  let hasSideEffects = 1;
+}

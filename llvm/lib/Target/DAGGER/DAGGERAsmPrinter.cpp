@@ -43,7 +43,7 @@ public:
       // Return pseudo: jump through LR (JMP48, target src = lr, offset 0).
       MCInst Inst;
       Inst.setOpcode(DAGGER::JMP48);
-      Inst.addOperand(MCOperand::createImm(dagger::SrcLr));
+      Inst.addOperand(MCOperand::createImm(dagger::srcLr()));
       Inst.addOperand(MCOperand::createImm(0));
       EmitToStreamer(*OutStreamer, Inst);
       return;

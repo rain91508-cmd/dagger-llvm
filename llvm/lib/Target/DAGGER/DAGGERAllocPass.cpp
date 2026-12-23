@@ -73,6 +73,7 @@
 #include "DAGGERInstrBuilder.h"
 #include "DAGGERMachineFunctionInfo.h"
 #include "DAGGERSubtarget.h"
+#include "MCTargetDesc/DAGGERExpConfig.h"
 #include "MCTargetDesc/DAGGERMCTargetDesc.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -89,6 +90,7 @@
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
 #include <map>
@@ -191,13 +193,81 @@ namespace {
 // Free general hands (soft partition, ruling D4). h0 mailbox, h3
 // frame-address scratch for slot pseudos, h11/h12 reserved invariant
 // hands (quiet inside loops in stage 4b), h13-15 memory phases.
-constexpr int FreeHands[] = {1, 2, 4, 5, 6, 7, 8, 9, 10};
-constexpr int Reach = 31;       // hand distance bound
-constexpr int WindowReach = 95; // load-result combined distance bound
+constexpr int FreeHandsBase[] = {1, 2, 4, 5, 6, 7, 8, 9, 10};
+
+// Allocator view of the experimental limit knobs
+// (docs/design/experimental-encoding.md). With the experimental
+// encoding off every field holds the current-ISA constant, so the
+// baseline allocator is unchanged. Real allocator knobs: lanes
+// (cap), hands (free pool), fibers (budget cap), reach, remote,
+// alias, stream, result, dep, link, offset. Emission-only:
+// mailbox (ABI still 8 slots in call/frame lowering and crt0;
+// the knob is parsed and validated but not yet exploited),
+// dest, remotewrite (never emitted),
+// loadwin/storewin/descwin (descriptor capacities the allocator
+// does not directly control; current behaviour is inside the
+// current capacities and the endpoint only raises them).
+struct AllocLimits {
+  bool Exp = false;
+  int LanesCap = 8;
+  int Hands = 16;
+  int FibersCap = 32;
+  int ReachMax = 31;    // max hand distance (hand 0: 27 current)
+  int Remote = 1;       // 0 none, 1 hand-0 only, 2 any hand
+  int Alias = 16;       // alias classes (frame = Alias-1)
+  int Stream = 7;       // stream slots (region cap min(Stream,29))
+  int ResultMax = 95;   // max load-result distance
+  int DepMax = 63;
+  int LinkMax = 63;
+  int OffsetMax = 256;  // reuse offset in [-OffsetMax, OffsetMax)
+  int Mailbox = 8;
+  SmallVector<int, 32> FreeHands;
+};
+const AllocLimits &lim() {
+  static const AllocLimits L = [] {
+    AllocLimits A;
+    A.FreeHands.assign(std::begin(FreeHandsBase), std::end(FreeHandsBase));
+    if (expEnabled()) {
+      const ExpLimits &E = expLimits();
+      A.Exp = true;
+      A.LanesCap = E.Lanes;
+      A.Hands = E.Hands;
+      A.FibersCap = E.Fibers;
+      A.ReachMax = E.Reach - 1;
+      A.Remote = E.Remote;
+      A.Alias = E.Alias;
+      A.Stream = E.Stream;
+      A.ResultMax = E.Result - 1;
+      A.DepMax = E.Dep;
+      A.LinkMax = E.Link;
+      A.OffsetMax = E.Offset;
+      A.Mailbox = E.Mailbox;
+      for (int H = 16; H < E.Hands; ++H)
+        A.FreeHands.push_back(H);
+      if (E.Mailbox > E.Reach)
+        report_fatal_error(
+            "dagger experimental encoding: mailbox exceeds reach "
+            "(capture distance mailbox-1 must be < reach)");
+    }
+    return A;
+  }();
+  return L;
+}
+int reachMax() { return lim().ReachMax; }
+int windowMax() { return lim().ResultMax; }
+int reachOfHand(int Hand) {
+  // Current ISA: hand 0 rotating depth 28 (specials at 28-31).
+  // Experimental: specials are kind-2 sources, every hand reaches
+  // ReachMax (current-limits preset: 31, not the current 27 --
+  // the recorded reach-knob inexactness).
+  return !lim().Exp && Hand == 0 ? 27 : lim().ReachMax;
+}
+int streamCap() { return std::min(lim().Stream, 29); }
 
 struct Stats {
   long Segments = 0, Nodes = 0, ChainLocal = 0, Exports = 0, Relays = 0;
   long Pads = 0, Setfs = 0, FibersMax = 0, FalseChains = 0;
+  long MaxHand = 0;
   long ValueFallback = 0, BlockFallback = 0, FunctionFallback = 0;
   long FallbackReach = 0, FallbackFiber = 0, FallbackJoin = 0;
   long FallbackLoopDrift = 0, FallbackWindow = 0, FallbackCursor = 0;
@@ -322,7 +392,7 @@ struct Chain {
   int Colour = 0; // fiber within Lane
   int Lane = 0;   // stage 4d partition assignment
   int PrevOnColour = -1;
-  int absFiber() const { return Lane * 32 + Colour; }
+  int absFiber() const { return colourOf(Lane, Colour); }
 };
 
 // One exit establishment obligation of a segment: leave cross-block
@@ -668,8 +738,18 @@ struct Allocator {
   explicit Allocator(MachineFunction &MF, Stats &St)
       : MF(MF), STI(MF.getSubtarget<DAGGERSubtarget>()), St(St),
         FiberBudget(STI.FiberBudget ? STI.FiberBudget : 32) {
+    // Experimental caps: fibers/lanes knobs bound the budgets
+    // (allocator lane count itself stays -dagger-alloc-lanes,
+    // default 2, so endpoint measurement at 2 lanes is comparable
+    // and endpoint lanes are opt-in). remote=0 forces one lane:
+    // no value can be read cross-lane.
+    FiberBudget = std::min(FiberBudget, unsigned(lim().FibersCap));
     unsigned Limit = STI.LaneLimit ? STI.LaneLimit : 8;
-    LaneCount = std::max(1u, std::min({AllocLanes.getValue(), Limit, 8u}));
+    LaneCount = std::max(
+        1u, std::min({AllocLanes.getValue(), Limit, 8u,
+                       unsigned(lim().LanesCap)}));
+    if (lim().Remote == 0)
+      LaneCount = 1;
   }
   // Lane of a node: chain lane, else pinned lane 0 (capture/publish/
   // branch/memory descriptor; phases follow their source instead).
@@ -958,7 +1038,7 @@ struct Allocator {
   // measurement: export 1.0 once per cross-lane value, per
   // consuming lane min(1.0, 0.5*consumers) (import-once cap),
   // rematerialisation cap, slack-weighted balance, scalarisation
-  // J = cut + 0.5*max(0, maxload-meanload). Reach is a feasibility
+  // J = cut + 0.5*max(0, maxload-meanload). reachMax() is a feasibility
   // constraint: a partition whose estimated hand-0 export span for
   // any cross-lane value exceeds the rotating window is rejected,
   // never priced. A segment splits only where the predicted
@@ -1002,7 +1082,7 @@ struct Allocator {
     }
     // Chains consuming an invariant entry value inside a loop pin
     // to lane 0 (see feasible()).
-    if (inLoop(S.MBB))
+    if (inLoop(S.MBB) && lim().Remote != 2)
       for (Value &V : S.Values) {
         if (V.Producer != -3 || V.CrossIdx < 0 ||
             !Cross[V.CrossIdx].Invariant)
@@ -1092,7 +1172,7 @@ struct Allocator {
       }
       return cutOf(Assign) + 0.5 * std::max(0.0, Max - Total / K);
     };
-    // Reach feasibility estimate: intervening hand-0 exports on the
+    // reachMax() feasibility estimate: intervening hand-0 exports on the
     // producer lane between producer and last consumer (node order
     // approximates schedule order) must leave the export within
     // the 28-slot rotating window (remote distance <= 27).
@@ -1100,7 +1180,7 @@ struct Allocator {
       // Invariant entry values (h11/h12, lane 0) may not be consumed
       // cross-lane inside a loop: fork-export would move the value
       // location and force an in-loop establishment write.
-      if (inLoop(S.MBB))
+      if (inLoop(S.MBB) && lim().Remote != 2)
         for (Value &V : S.Values) {
           if (V.Producer != -3 || V.CrossIdx < 0 ||
               !Cross[V.CrossIdx].Invariant)
@@ -1132,7 +1212,11 @@ struct Allocator {
               O.ProdIdx <= E.LastConsIdx)
             Span++;
         }
-        if (Span > 24)
+        // Span bound: 24 of the 28-slot hand-0 window currently;
+        // the reach bound less the same margin experimentally
+        // (remote=2 exports spread over the free-hand pool, so
+        // this stays a conservative feasibility estimate).
+        if (Span > (lim().Exp ? reachMax() - 3 : 24))
           return false;
       }
       return true;
@@ -1161,7 +1245,7 @@ struct Allocator {
     }
     (void)Assigned;
     // FM refinement: best feasible single-chain move until none
-    // improves J. Reach-violating moves are rejected outright.
+    // improves J. reachMax()-violating moves are rejected outright.
     double CurJ = objective(Assign);
     for (int Pass = 0; Pass < 64; ++Pass) {
       int BestChain = -1, BestLane = -1;
@@ -1482,8 +1566,9 @@ struct Allocator {
         V.ExportHand = Cross[V.CrossIdx].AgreedHand;
         V.Hand = V.ExportHand;
         V.HandLane = 0;
-      } else if (CrossLane && P.Kind != VK_CAPTURE) {
+      } else if (CrossLane && P.Kind != VK_CAPTURE && lim().Remote != 2) {
         V.ExportHand = 0; // producer lane hand 0: remote-readable
+                          // (remote=2 exports to a free hand instead)
         V.Hand = 0;
         V.HandLane = ProdLane;
         St.Hand0Exports++;
@@ -1519,9 +1604,9 @@ struct Allocator {
     for (int Vi : Order) {
       auto Iv = interval(Vi);
       int Lane = S.Values[Vi].ExportLane;
-      int BestHand = FreeHands[0], BestCost = INT_MAX;
-      for (int H : FreeHands) {
-        int Key = Lane * 16 + H;
+      int BestHand = lim().FreeHands[0], BestCost = INT_MAX;
+      for (int H : lim().FreeHands) {
+        int Key = Lane * 64 + H;
         int Cost = 0;
         for (auto &Other : HandIntervals[Key])
           if (Other.first > Iv.first && Other.first < Iv.second)
@@ -1537,7 +1622,7 @@ struct Allocator {
       S.Values[Vi].ExportHand = BestHand;
       S.Values[Vi].Hand = BestHand;
       S.Values[Vi].HandLane = Lane;
-      HandIntervals[Lane * 16 + BestHand].push_back(Iv);
+      HandIntervals[Lane * 64 + BestHand].push_back(Iv);
     }
   }
   // ---- Stage 4b function-level planning ----
@@ -1810,7 +1895,7 @@ struct Allocator {
     case VK_FRAMEADDR:
       return true;
     case VK_RDSPEC:
-      return N.Aux == SrcSp; // SP is stable; LR is not rematerialised
+      return N.Aux == srcSp(); // SP is stable; LR is not rematerialised
     case VK_RIOP: {
       int Vi = valueIdx(S, N.Srcs[0]);
       if (Vi < 0)
@@ -2102,7 +2187,7 @@ struct Allocator {
       CrossVal &CV = Cross[Ci];
       std::set<int> Forbidden = forbiddenHands(CV);
       int BestHand = -1, BestDist = 0, BestCost = INT_MAX;
-      for (int H : FreeHands) {
+      for (int H : lim().FreeHands) {
         if (Forbidden.count(H))
           continue;
         for (int D = 0; D <= 15; ++D) {
@@ -3332,7 +3417,7 @@ struct Allocator {
       llvm::sort(Descs, [&](StreamDescPlan &A, StreamDescPlan &B) {
         return firstOrd(A) < firstOrd(B);
       });
-      if (Descs.size() > 7) {
+      if (int(Descs.size()) > streamCap()) {
         St.StreamDeclineWindow += Descs.size() - 7;
         Descs.resize(7);
       }
@@ -3464,7 +3549,7 @@ struct Allocator {
                   Loops[KV.first].Blocks.count(IL.Header))
                 Offset += KV2.second.Plan.N;
             }
-            if (D.Slot + Offset > 7) {
+            if (D.Slot + Offset > streamCap()) {
               St.StreamDeclineWindow++;
               RD.Ok = false;
               Changed = true;
@@ -3730,6 +3815,8 @@ namespace {
 
 // Hand writes an exported node performs (must match emission exactly).
 int exportWrites(const Node &N) {
+  if (N.Kind == VK_LI && lim().Exp)
+    return 1; // single LI imm64
   if (N.Kind == VK_LI) {
     int64_t V = N.Imm;
     if (V >= -(1LL << 25) && V < (1LL << 25))
@@ -3776,7 +3863,7 @@ struct Scheduler {
   std::map<int, int> RemainingUses; // value -> unscheduled uses
   std::set<int> SlotLoaded;         // values materialised from slot
   std::set<int> LiveOutStored;      // value*64+reg index done (by value)
-  int CursorAbs = 0; // cursor absolute fiber (lane<<5|fiber)
+  int CursorAbs = 0; // cursor absolute fiber (colour)
   bool Failed = false;
   std::map<int, int> ExitDist; // final distance of preserved phi values
 
@@ -3801,7 +3888,7 @@ struct Scheduler {
         DescOrderPos[(*DescOrder)[I]] = I;
     for (int L = 0; L < 8; ++L)
       for (int H = 0; H < 16; ++H)
-        HandCounter[L * 16 + H] = 0;
+        HandCounter[L * 64 + H] = 0;
     // Agreed entry state (lane 0 residence): counters offset so each
     // entry value sits at its agreed distance on its agreed hand.
     for (auto &Entry : S.EntryCVs) {
@@ -3996,18 +4083,16 @@ struct Scheduler {
     int Head = S.Chains[N.Chain].Nodes.front();
     return DoneNodes.count(Head) > 0;
   }
-  // Hand 0 rotating depth is 28 (remote distance <= 27, specials
-  // occupy 28-31 local); other hands reach 31.
-  static int reachOf(int Hand) { return Hand == 0 ? 27 : Reach; }
+  static int reachOf(int Hand) { return reachOfHand(Hand); }
   int slackOf(int Vi) {
     Value &V = S.Values[Vi];
     if (!V.Produced || RemainingUses[Vi] == 0)
       return INT_MAX;
     if (V.HandWriteIdx >= 0)
       return reachOf(V.Hand) -
-             (HandCounter[V.HandLane * 16 + V.Hand] - V.HandWriteIdx);
+             (HandCounter[V.HandLane * 64 + V.Hand] - V.HandWriteIdx);
     if (V.WindowDescIdx >= 0)
-      return WindowReach - (DescCounter - V.WindowDescIdx);
+      return windowMax() - (DescCounter - V.WindowDescIdx);
     return INT_MAX;
   }
 
@@ -4025,11 +4110,11 @@ struct Scheduler {
           continue;
         if (Hand >= 0 && V.HandWriteIdx >= 0 && V.Hand == Hand &&
             V.HandLane == Lane &&
-            HandCounter[Lane * 16 + Hand] + Writes - V.HandWriteIdx >
+            HandCounter[Lane * 64 + Hand] + Writes - V.HandWriteIdx >
                 reachOf(Hand))
           Victim = I;
         if (Hand < 0 && V.WindowDescIdx >= 0 &&
-            DescCounter + 1 - V.WindowDescIdx > WindowReach)
+            DescCounter + 1 - V.WindowDescIdx > windowMax())
           Victim = I;
         if (Victim >= 0)
           break;
@@ -4101,12 +4186,12 @@ struct Scheduler {
                     // in-loop establishment write to h11/h12)
     // Already expired: cannot even read it to relay. Block fallback.
     if (V.HandWriteIdx >= 0 &&
-        HandCounter[V.HandLane * 16 + V.Hand] - V.HandWriteIdx >
+        HandCounter[V.HandLane * 64 + V.Hand] - V.HandWriteIdx >
             reachOf(V.Hand)) {
       St.FallbackReach++;
       return false;
     }
-    if (V.WindowDescIdx >= 0 && DescCounter - V.WindowDescIdx > WindowReach) {
+    if (V.WindowDescIdx >= 0 && DescCounter - V.WindowDescIdx > windowMax()) {
       St.FallbackWindow++;
       return false;
     }
@@ -4142,28 +4227,32 @@ struct Scheduler {
     int TargetLane = CurLane;
     bool ToHand0 = false;
     bool Import = false;
+    bool RemoteAny = lim().Remote == 2; // any hand remote-readable
     if (ConsLanes.size() == 1 && *ConsLanes.begin() != CurLane &&
-        (V.Hand == 0 || V.HandWriteIdx < 0 || V.Producer == -3 ||
+        (RemoteAny || V.Hand == 0 || V.HandWriteIdx < 0 ||
+         V.Producer == -3 ||
          (V.Producer >= 0 &&
           S.Nodes[V.Producer].Kind == VK_CAPTURE))) {
       // All remaining consumers on one other lane. Import directly
-      // when the value is remote-readable (hand 0) or window/fiber
-      // resident; entry/capture values fork-export first (below).
-      if (V.Hand == 0 || V.HandWriteIdx < 0) {
+      // when the value is remote-readable (hand 0, or any hand at
+      // remote=2) or window/fiber resident; entry/capture values
+      // fork-export first (below).
+      if (RemoteAny || V.Hand == 0 || V.HandWriteIdx < 0) {
         TargetLane = *ConsLanes.begin();
         Import = true;
       } else {
         ToHand0 = true; // fork-export; import happens at next relay
       }
-    } else if (ConsLanes.size() > 1 ||
-               (ConsLanes.size() == 1 &&
-                *ConsLanes.begin() != CurLane)) {
+    } else if (!RemoteAny &&
+               (ConsLanes.size() > 1 ||
+                (ConsLanes.size() == 1 &&
+                 *ConsLanes.begin() != CurLane))) {
       ToHand0 = true; // refresh / establish hand-0 export
     }
     int BestHand = -1;
     if (ToHand0) {
       if (V.Hand == 0 && V.HandLane == CurLane &&
-          HandCounter[CurLane * 16] - V.HandWriteIdx <= 27 &&
+          HandCounter[CurLane * 64] - V.HandWriteIdx <= 27 &&
           V.Producer != -3) {
         // Already exported and in reach; a refresh is only needed
         // when expiry actually threatens, which the caller knows.
@@ -4178,7 +4267,7 @@ struct Scheduler {
       // Quietest free hand on the target lane, provided the relay
       // write itself expires no other pending value on that hand.
       int BestScore = INT_MAX;
-      for (int H : FreeHands) {
+      for (int H : lim().FreeHands) {
         if (TargetLane == CurLane && H == V.Hand &&
             V.HandWriteIdx >= 0)
           continue;
@@ -4191,14 +4280,14 @@ struct Scheduler {
           if (O.Hand == H && O.HandLane == TargetLane &&
               O.HandWriteIdx >= 0) {
             Pending++;
-            if (HandCounter[TargetLane * 16 + H] + 1 - O.HandWriteIdx >
+            if (HandCounter[TargetLane * 64 + H] + 1 - O.HandWriteIdx >
                 reachOf(H))
               ExpiresOther = true;
           }
         }
         if (ExpiresOther)
           continue;
-        int Score = Pending * 1024 + HandCounter[TargetLane * 16 + H];
+        int Score = Pending * 1024 + HandCounter[TargetLane * 64 + H];
         if (Score < BestScore) {
           BestScore = Score;
           BestHand = H;
@@ -4218,7 +4307,7 @@ struct Scheduler {
       Node &P = S.Nodes[V.Producer];
       if (P.Kind == VK_LI || P.Kind == VK_LIADDR ||
           P.Kind == VK_FRAMEADDR || P.Kind == VK_RIOP ||
-          (P.Kind == VK_RDSPEC && P.Aux == SrcSp)) {
+          (P.Kind == VK_RDSPEC && P.Aux == srcSp())) {
         Action Act;
         Act.Ty = Action::RematAct;
         Act.Value = Vi;
@@ -4228,11 +4317,11 @@ struct Scheduler {
         Seq.push_back(Act);
         // RIOP address arithmetic rematerialises as LIADDR+RIOP:
         // two hand writes (exportWrites counts the node alone).
-        HandCounter[TargetLane * 16 + BestHand] +=
+        HandCounter[TargetLane * 64 + BestHand] +=
             P.Kind == VK_RIOP ? 2 : exportWrites(P);
         V.Hand = BestHand;
         V.HandLane = TargetLane;
-        V.HandWriteIdx = HandCounter[TargetLane * 16 + BestHand];
+        V.HandWriteIdx = HandCounter[TargetLane * 64 + BestHand];
         V.WindowDescIdx = -1;
         V.Relays++;
         St.Remats++;
@@ -4247,10 +4336,10 @@ struct Scheduler {
     Act.RelayHand = BestHand;
     Act.RelayLane = TargetLane;
     Seq.push_back(Act);
-    HandCounter[TargetLane * 16 + BestHand]++;
+    HandCounter[TargetLane * 64 + BestHand]++;
     V.Hand = BestHand;
     V.HandLane = TargetLane;
-    V.HandWriteIdx = HandCounter[TargetLane * 16 + BestHand];
+    V.HandWriteIdx = HandCounter[TargetLane * 64 + BestHand];
     V.WindowDescIdx = -1;
     V.Relays++;
     St.Relays++;
@@ -4294,10 +4383,11 @@ struct Scheduler {
         Value &V = S.Values[Vi];
         if (V.Homed || V.HandWriteIdx < 0 || V.HandLane == ConsLane)
           continue;
-        if (V.Hand != 0) {
+        if (V.Hand != 0 && lim().Remote != 2) {
           // Entry/capture value on a lane-0 free/agreed hand:
           // fork-export to hand 0, then read remotely (or import
-          // on a later consumer once exported).
+          // on a later consumer once exported). At remote=2 the
+          // consumer reads the agreed/free hand directly.
           if (!relayValue(Vi))
             return false;
           continue;
@@ -4365,7 +4455,7 @@ struct Scheduler {
         DstV->HandWriteIdx = -1;
         St.Descriptors++;
       } else if (Export) {
-        int Key = DstV->ExportLane * 16 + DstV->ExportHand;
+        int Key = DstV->ExportLane * 64 + DstV->ExportHand;
         HandCounter[Key] += exportWrites(N);
         DstV->Hand = DstV->ExportHand;
         DstV->HandLane = DstV->ExportLane;
@@ -4471,7 +4561,7 @@ struct Scheduler {
         return S.Chains[P.Chain].absFiber();
     }
     if (V.HandWriteIdx >= 0)
-      return V.HandLane * 32 + (CursorAbs & 31);
+      return colourOf(V.HandLane, fiberOfColour(CursorAbs));
     return CursorAbs;
   }
 
@@ -4660,9 +4750,10 @@ struct Scheduler {
       };
       SmallVector<Cand, 64> Cands;
       auto deltaTo = [&](int Abs) {
-        if ((Abs >> 5) != (CursorAbs >> 5))
+        if (laneOfColour(Abs) != laneOfColour(CursorAbs))
           return 8; // cross-lane: absolute form / SETF
-        return (Abs - CursorAbs + 32) % 32;
+        int F = lim().FibersCap;
+        return (fiberOfColour(Abs) - fiberOfColour(CursorAbs) + F) % F;
       };
       for (Node &N : S.Nodes) {
         if (N.Dropped)
@@ -4960,10 +5051,10 @@ struct Scheduler {
     if (V.Producer == -1)
       return SlotLoaded.count(Vi) > 0;
     if (V.HandWriteIdx >= 0)
-      return HandCounter[V.HandLane * 16 + V.Hand] - V.HandWriteIdx <=
+      return HandCounter[V.HandLane * 64 + V.Hand] - V.HandWriteIdx <=
              reachOf(V.Hand);
     if (V.WindowDescIdx >= 0)
-      return DescCounter - V.WindowDescIdx <= WindowReach;
+      return DescCounter - V.WindowDescIdx <= windowMax();
     return V.Producer >= 0 || V.Producer == -3; // fiber-resident / entry
   }
 
@@ -5101,7 +5192,7 @@ struct Scheduler {
       // Establishment writes are lane-0 agreed hands; a value on
       // another lane's hand 0 only needs its current distance in
       // reach (republish reads it remotely).
-      int Dist = HandCounter[V.HandLane * 16 + V.Hand] - V.HandWriteIdx;
+      int Dist = HandCounter[V.HandLane * 64 + V.Hand] - V.HandWriteIdx;
       int Extra = V.HandLane == 0 ? WritesByHand[V.Hand] : 0;
       if (Dist + Extra <= reachOf(V.Hand))
         return true;
@@ -5198,7 +5289,7 @@ struct Scheduler {
     for (int HandCount : {14, 13}) {
       int Count = HandCount == 14 ? S.StaPad : S.LdaPad;
       while (Count > 0) {
-        int Chunk = std::min(Count, 31);
+        int Chunk = std::min(Count, lim().Exp ? 255 : 31);
         Action Pad;
         Pad.Ty = Action::PadAct;
         Pad.Hand = HandCount;
@@ -5227,7 +5318,7 @@ struct Scheduler {
       if (V.Homed || V.HandWriteIdx < 0 || V.HandLane != 0)
         return false;
       int Dist = HandCounter[V.Hand] - V.HandWriteIdx;
-      if (Dist > Reach)
+      if (Dist > reachMax())
         return false;
       ExitDist[Ci] = Dist;
       RemainingUses[Vi]--;
@@ -5977,7 +6068,8 @@ void Allocator::analyzeContract(
     });
     std::map<int, int> CompClass;
     for (int I = 0, E = CompList.size(); I < E; ++I) {
-      if (I < 14) {
+      // User classes 1..Alias-2; Alias-1 is the frame class.
+      if (I < lim().Alias - 2) {
         CompClass[CompList[I].Root] = I + 1;
         St.ClassesUsed++;
       } else {
@@ -6104,7 +6196,7 @@ void Allocator::analyzeContract(
         if (P.StaBase < 0 || P.StaBase != S.StaBase)
           continue;
         int Dist = S.StaOff - P.StaOff;
-        if (Dist < 1 || Dist > 63)
+        if (Dist < 1 || Dist > lim().LinkMax)
           continue;
         bool Between = false;
         for (MemOp &M : MemOps) {
@@ -6149,7 +6241,7 @@ void Allocator::analyzeContract(
             ((M.P.Base == Prov::Frame && M.P.FI == P.P.FI) ||
              (M.P.Base == Prov::Global && M.P.GV == P.P.GV))) {
           int64_t Diff = M.P.Off - P.P.Off;
-          if (Diff >= -256 && Diff <= 255) {
+          if (Diff >= -lim().OffsetMax && Diff < lim().OffsetMax) {
             M.Reuse = true;
             M.ReuseOff = int(Diff);
             M.ReusePred = Prev;
@@ -6573,7 +6665,7 @@ void Allocator::analyzeContract(
           if (P.StaBase < 0 || P.StaBase != L.StaBase)
             continue;
           int Dep = (L.StaOff - 1) - P.StaOff;
-          if (Dep >= 0 && Dep <= 63)
+          if (Dep >= 0 && Dep <= lim().DepMax)
             ByDep[Dep].insert(Ci);
         }
         for (auto &KV : ByDep) {
@@ -6628,7 +6720,7 @@ void Allocator::analyzeContract(
             if (!TInv || T <= 0)
               continue;
             int Dep = T + L.StaOff - 1 - P.StaOff;
-            if (Dep < 0 || Dep > 63)
+            if (Dep < 0 || Dep > lim().DepMax)
               continue;
             for (int Pi : CoverCands) {
               MemOp &P0 = MemOps[Pi];
@@ -6719,7 +6811,7 @@ void Allocator::analyzeContract(
         int Dep = (L.StaOff - 1) - P.StaOff;
         if (Dep < 0)
           continue;
-        if (Dep > 63) { DepOverflow = true; continue; }
+        if (Dep > lim().DepMax) { DepOverflow = true; continue; }
         bool Ok = true;
         for (MemOp &S : MemOps) {
           if (S.IsLoad || &S == &P)
@@ -7154,7 +7246,7 @@ struct Emitter {
       : A(A), S(S), St(A.St), MBB(*S.MBB), It(S.Insert) {
     for (int L = 0; L < 8; ++L)
       for (int H = 0; H < 16; ++H)
-        HandCounter[L * 16 + H] = 0;
+        HandCounter[L * 64 + H] = 0;
     Locs.resize(S.Values.size());
     // Agreed entry state, mirroring the scheduler simulation.
     for (auto &Entry : S.EntryCVs) {
@@ -7204,11 +7296,18 @@ struct Emitter {
   // Delta forms stay within the cursor lane; cross-lane placement
   // needs an absolute form or SETF (returns 8 = unreachable delta).
   int deltaTo(int Abs) {
-    if ((Abs >> 5) != (Cursor >> 5))
+    // Experimental emission always names absolute placement, so
+    // every delta-form choice below falls through to the absolute
+    // form (the X encoding has no width saving to chase).
+    if (lim().Exp)
       return 8;
-    return (Abs - Cursor + 32) % 32;
+    if (laneOfColour(Abs) != laneOfColour(Cursor))
+      return 8;
+    return (fiberOfColour(Abs) - fiberOfColour(Cursor) + 32) % 32;
   }
-  bool sameLane(int Abs) { return (Abs >> 5) == (Cursor >> 5); }
+  bool sameLane(int Abs) {
+    return laneOfColour(Abs) == laneOfColour(Cursor);
+  }
   void noteDelta(int D) {
     if (D == 0) St.Delta0++;
     else if (D == 1) St.Delta1++;
@@ -7230,45 +7329,54 @@ struct Emitter {
     if (ChainFib) {
       SI.Kind = 2;
       In.Srcs.push_back(SI);
-      return SrcFib;
+      return srcFib();
     }
     if (L.HandWrite >= 0) {
-      int Dist = HandCounter[L.HandLane * 16 + L.Hand] - L.HandWrite;
+      int Dist = HandCounter[L.HandLane * 64 + L.Hand] - L.HandWrite;
       St.MaxHandDist = std::max(St.MaxHandDist, long(Dist));
+      St.MaxHand = std::max(St.MaxHand, long(L.Hand));
       if (L.HandLane != ConsLane) {
-        if (L.Hand != 0 || Dist < 0 || Dist > 27)
+        if ((lim().Remote != 2 && L.Hand != 0) || Dist < 0 ||
+            Dist > reachOfHand(L.Hand))
           Failed = true;
         SI.Kind = 4;
         In.Srcs.push_back(SI);
         St.RemoteReads++;
-        return packSrc(true, L.HandLane, Dist);
+        // Current encoding: remote read names the producer lane
+        // (hand 0 implicit). Experimental: ring source names
+        // lane and hand explicitly.
+        return lim().Exp ? srcHandLane(L.HandLane, L.Hand, Dist)
+                         : packSrc(true, L.HandLane, Dist);
       }
-      if (Dist < 0 || Dist > (L.Hand == 0 ? 27 : Reach))
+      if (Dist < 0 || Dist > reachOfHand(L.Hand))
         Failed = true;
       SI.Kind = 0;
       In.Srcs.push_back(SI);
-      return srcHand(L.Hand, Dist);
+      return srcHandLane(L.HandLane, L.Hand, Dist);
     }
     if (L.WindowDesc >= 0) {
       int Dist = DescCounter - L.WindowDesc;
       St.MaxWindowDist = std::max(St.MaxWindowDist, long(Dist));
-      if (Dist < 0 || Dist > WindowReach)
+      if (Dist < 0 || Dist > windowMax())
         Failed = true;
       SI.Kind = 0;
       In.Srcs.push_back(SI);
-      return srcHand(13 + Dist / 32, Dist % 32);
+      return lim().Exp ? xSrcResult(Dist)
+                       : srcHand(13 + Dist / 32, Dist % 32);
     }
     // Fiber-resident (chain tail read by phase / live-out store).
     SI.Kind = 2;
     In.Srcs.push_back(SI);
-    return SrcFib;
+    return srcFib();
   }
   bool shortable(int Vi, int ConsLane, int &Hand, int &Dist) {
+    if (lim().Exp)
+      return false; // no short form in experimental emission
     Loc &L = Locs[Vi];
     if (L.HandWrite >= 0) {
       if (L.HandLane != ConsLane)
         return false; // short operand is local-only
-      Dist = HandCounter[L.HandLane * 16 + L.Hand] - L.HandWrite;
+      Dist = HandCounter[L.HandLane * 64 + L.Hand] - L.HandWrite;
       Hand = L.Hand;
       return Dist >= 0 && Dist <= 7;
     }
@@ -7281,7 +7389,7 @@ struct Emitter {
   }
   int64_t dstField(int Vi, bool Export, int Hand) {
     if (!Export)
-      return daggeremit::DstFiber;
+      return daggeremit::dstFiber();
     Node &P = S.Nodes[S.Values[Vi].Producer];
     return P.ChainSucc >= 0 ? dstDual(Hand) : dstHand(Hand);
   }
@@ -7289,10 +7397,10 @@ struct Emitter {
     Loc &L = Locs[Vi];
     if (Export) {
       int Lane = S.Values[Vi].ExportLane;
-      HandCounter[Lane * 16 + Hand] += Writes;
+      HandCounter[Lane * 64 + Hand] += Writes;
       L.Hand = Hand;
       L.HandLane = Lane;
-      L.HandWrite = HandCounter[Lane * 16 + Hand];
+      L.HandWrite = HandCounter[Lane * 64 + Hand];
       L.WindowDesc = -1;
     }
     // Fiber register written unless this is a hand-only export.
@@ -7309,7 +7417,7 @@ struct Emitter {
     int DstVi = N.Dst.isValid() ? valIdx(N.Dst) : -1;
     bool Export = DstVi >= 0 && S.Values[DstVi].NeedsExport;
     int Hand = Export ? S.Values[DstVi].ExportHand : -1;
-    int64_t Dst = DstVi >= 0 ? dstField(DstVi, Export, Hand) : daggeremit::DstFiber;
+    int64_t Dst = DstVi >= 0 ? dstField(DstVi, Export, Hand) : daggeremit::dstFiber();
     Intent In;
     In.DstValue = DstVi;
     In.Placement = Colour;
@@ -7326,19 +7434,27 @@ struct Emitter {
     case VK_LI: {
       int64_t V = N.Imm;
       In.DstWrites = exportWrites(N);
+      if (lim().Exp) {
+        build(DAGGER::LI64, N.DL, In).addImm(Colour).addImm(Dst).addImm(V);
+        Cursor = Colour;
+        St.AbsForms++;
+        if (DstVi >= 0)
+          noteDst(DstVi, Export, Hand, 1, Colour);
+        break;
+      }
       if (V >= -64 && V <= 63 && deltaTo(Colour) <= 3) {
         SrcIntent SI;
         SI.Operand = 2; SI.Kind = 3;
         In.Srcs.push_back(SI);
         noteDelta(deltaTo(Colour));
         build(DAGGER::ADDI32, N.DL, In)
-            .addImm(deltaTo(Colour)).addImm(Dst).addImm(SrcZero).addImm(V);
+            .addImm(deltaTo(Colour)).addImm(Dst).addImm(srcZero()).addImm(V);
       } else if (V >= -32768 && V <= 32767) {
         SrcIntent SI;
         SI.Operand = 2; SI.Kind = 3;
         In.Srcs.push_back(SI);
         build(DAGGER::ADDI48, N.DL, In)
-            .addImm(Colour).addImm(Dst).addImm(SrcZero).addImm(V);
+            .addImm(Colour).addImm(Dst).addImm(srcZero()).addImm(V);
       } else if (V >= -(1LL << 25) && V < (1LL << 25)) {
         build(DAGGER::LI48, N.DL, In).addImm(Colour).addImm(Dst).addImm(V);
       } else if (V >= -(1LL << 41) && V < (1LL << 41)) {
@@ -7359,7 +7475,7 @@ struct Emitter {
           SrcIntent SI;
           SI.Operand = 2; SI.Value = DstVi; SI.Kind = Export ? 0 : 2;
           Sh.Srcs.push_back(SI);
-          int64_t Back = Export ? srcHand(Hand, 0) : SrcFib;
+          int64_t Back = Export ? srcHand(Hand, 0) : srcFib();
           build(DAGGER::SLLI32, N.DL, Sh)
               .addImm(0).addImm(Dst).addImm(Back).addImm(16);
           uint64_t Chunk = (U >> Shift) & 0xFFFF;
@@ -7421,7 +7537,7 @@ struct Emitter {
         noteDelta(deltaTo(Colour));
         build(DAGGER::TAP_S, N.DL, In).addImm(deltaTo(Colour)).addImm(Hand);
       } else {
-        int64_t Src = srcOperand(SrcVi, Fib, In, 2, Colour >> 5);
+        int64_t Src = srcOperand(SrcVi, Fib, In, 2, laneOfColour(Colour));
         if (deltaTo(Colour) <= 3) {
           noteDelta(deltaTo(Colour));
           build(DAGGER::ADDI32, N.DL, In)
@@ -7443,9 +7559,9 @@ struct Emitter {
       int SH = -1, SD = -1;
       bool Use32 = false, Swap = false;
       if (Op32 && deltaTo(Colour) <= 3) {
-        if (!BFib && shortable(BVi, Colour >> 5, SH, SD))
+        if (!BFib && shortable(BVi, laneOfColour(Colour), SH, SD))
           Use32 = true;
-        else if (!AFib && commutative(N.Op()) && shortable(AVi, Colour >> 5, SH, SD)) {
+        else if (!AFib && commutative(N.Op()) && shortable(AVi, laneOfColour(Colour), SH, SD)) {
           Use32 = true;
           Swap = true;
         }
@@ -7453,7 +7569,7 @@ struct Emitter {
       if (Use32) {
         int FullVi = Swap ? BVi : AVi;
         bool FullFib = Swap ? BFib : AFib;
-        int64_t Full = srcOperand(FullVi, FullFib, In, 2, Colour >> 5);
+        int64_t Full = srcOperand(FullVi, FullFib, In, 2, laneOfColour(Colour));
         SrcIntent SI;
         SI.Operand = 3; SI.Value = Swap ? AVi : BVi; SI.Kind = 1;
         In.Srcs.push_back(SI);
@@ -7462,8 +7578,8 @@ struct Emitter {
             .addImm(deltaTo(Colour)).addImm(Dst).addImm(Full)
             .addImm((SH << 3) | SD);
       } else {
-        int64_t A = srcOperand(AVi, AFib, In, 2, Colour >> 5);
-        int64_t B = srcOperand(BVi, BFib, In, 3, Colour >> 5);
+        int64_t A = srcOperand(AVi, AFib, In, 2, laneOfColour(Colour));
+        int64_t B = srcOperand(BVi, BFib, In, 3, laneOfColour(Colour));
         build(N.Op(), N.DL, In)
             .addImm(Colour).addImm(Dst).addImm(A).addImm(B);
         St.AbsForms++;
@@ -7476,7 +7592,7 @@ struct Emitter {
       int SrcVi = valIdx(N.Srcs[0]);
       bool Fib = chainFib(N.Srcs[0]);
       unsigned ChainOp = chainOf(N.Op());
-      bool ChainImm = ChainOp && Fib && !Export &&
+      bool ChainImm = !lim().Exp && ChainOp && Fib && !Export &&
           ((N.Op() == DAGGER::ADDI48 && N.Imm >= -16 && N.Imm <= 15) ||
            (N.Op() != DAGGER::ADDI48 && N.Imm >= 0 && N.Imm <= 31));
       if (ChainImm) {
@@ -7489,12 +7605,12 @@ struct Emitter {
         build(ChainOp, N.DL, In).addImm(deltaTo(Colour)).addImm(N.Imm);
       } else if (ri32Of(N.Op()) && deltaTo(Colour) <= 3 &&
                  riImmFits(N.Op(), N.Imm, 7)) {
-        int64_t Src = srcOperand(SrcVi, Fib, In, 2, Colour >> 5);
+        int64_t Src = srcOperand(SrcVi, Fib, In, 2, laneOfColour(Colour));
         noteDelta(deltaTo(Colour));
         build(ri32Of(N.Op()), N.DL, In)
             .addImm(deltaTo(Colour)).addImm(Dst).addImm(Src).addImm(N.Imm);
       } else {
-        int64_t Src = srcOperand(SrcVi, Fib, In, 2, Colour >> 5);
+        int64_t Src = srcOperand(SrcVi, Fib, In, 2, laneOfColour(Colour));
         build(N.Op(), N.DL, In)
             .addImm(Colour).addImm(Dst).addImm(Src).addImm(N.Imm);
         St.AbsForms++;
@@ -7504,8 +7620,8 @@ struct Emitter {
       break;
     }
     case VK_FP_BINOP: {
-      int64_t A = srcOperand(valIdx(N.Srcs[0]), chainFib(N.Srcs[0]), In, 2, Colour >> 5);
-      int64_t B = srcOperand(valIdx(N.Srcs[1]), chainFib(N.Srcs[1]), In, 3, Colour >> 5);
+      int64_t A = srcOperand(valIdx(N.Srcs[0]), chainFib(N.Srcs[0]), In, 2, laneOfColour(Colour));
+      int64_t B = srcOperand(valIdx(N.Srcs[1]), chainFib(N.Srcs[1]), In, 3, laneOfColour(Colour));
       build(N.Op(), N.DL, In)
           .addImm(Colour).addImm(Dst).addImm(A).addImm(B).addImm(7);
       Cursor = Colour;
@@ -7514,7 +7630,7 @@ struct Emitter {
       break;
     }
     case VK_FP_UNOP: {
-      int64_t A = srcOperand(valIdx(N.Srcs[0]), chainFib(N.Srcs[0]), In, 2, Colour >> 5);
+      int64_t A = srcOperand(valIdx(N.Srcs[0]), chainFib(N.Srcs[0]), In, 2, laneOfColour(Colour));
       if (N.Op() == DAGGER::FSQRT)
         build(N.Op(), N.DL, In)
             .addImm(Colour).addImm(Dst).addImm(A).addImm(0).addImm(7);
@@ -7526,30 +7642,40 @@ struct Emitter {
       break;
     }
     case VK_FMA: {
-      int64_t A = srcOperand(valIdx(N.Srcs[0]), chainFib(N.Srcs[0]), In, 2, Colour >> 5);
-      int64_t B = srcOperand(valIdx(N.Srcs[1]), chainFib(N.Srcs[1]), In, 3, Colour >> 5);
-      int64_t C = srcOperand(valIdx(N.Srcs[2]), chainFib(N.Srcs[2]), In, 4, Colour >> 5);
-      // RR3 placement field is a 3-bit delta, not absolute.
-      if (deltaTo(Colour) > 7)
-        emitSetf(Colour);
-      noteDelta(deltaTo(Colour));
-      build(DAGGER::FMA, N.DL, In)
-          .addImm(deltaTo(Colour)).addImm(Dst).addImm(A).addImm(B).addImm(C);
+      int64_t A = srcOperand(valIdx(N.Srcs[0]), chainFib(N.Srcs[0]), In, 2, laneOfColour(Colour));
+      int64_t B = srcOperand(valIdx(N.Srcs[1]), chainFib(N.Srcs[1]), In, 3, laneOfColour(Colour));
+      int64_t C = srcOperand(valIdx(N.Srcs[2]), chainFib(N.Srcs[2]), In, 4, laneOfColour(Colour));
+      if (lim().Exp) {
+        build(DAGGER::FMA, N.DL, In)
+            .addImm(Colour).addImm(Dst).addImm(A).addImm(B).addImm(C);
+      } else {
+        // RR3 placement field is a 3-bit delta, not absolute.
+        if (deltaTo(Colour) > 7)
+          emitSetf(Colour);
+        noteDelta(deltaTo(Colour));
+        build(DAGGER::FMA, N.DL, In)
+            .addImm(deltaTo(Colour)).addImm(Dst).addImm(A).addImm(B).addImm(C);
+      }
       Cursor = Colour;
       St.AbsForms++;
       noteDst(DstVi, Export, Hand, 1, Colour);
       break;
     }
     case VK_SEL: {
-      int64_t C = srcOperand(valIdx(N.Srcs[0]), chainFib(N.Srcs[0]), In, 2, Colour >> 5);
-      int64_t T = srcOperand(valIdx(N.Srcs[1]), chainFib(N.Srcs[1]), In, 3, Colour >> 5);
-      int64_t F = srcOperand(valIdx(N.Srcs[2]), chainFib(N.Srcs[2]), In, 4, Colour >> 5);
-      // RR3 placement field is a 3-bit delta, not absolute.
-      if (deltaTo(Colour) > 7)
-        emitSetf(Colour);
-      noteDelta(deltaTo(Colour));
-      build(DAGGER::SEL3, N.DL, In)
-          .addImm(deltaTo(Colour)).addImm(Dst).addImm(C).addImm(T).addImm(F);
+      int64_t C = srcOperand(valIdx(N.Srcs[0]), chainFib(N.Srcs[0]), In, 2, laneOfColour(Colour));
+      int64_t T = srcOperand(valIdx(N.Srcs[1]), chainFib(N.Srcs[1]), In, 3, laneOfColour(Colour));
+      int64_t F = srcOperand(valIdx(N.Srcs[2]), chainFib(N.Srcs[2]), In, 4, laneOfColour(Colour));
+      if (lim().Exp) {
+        build(DAGGER::SEL3, N.DL, In)
+            .addImm(Colour).addImm(Dst).addImm(C).addImm(T).addImm(F);
+      } else {
+        // RR3 placement field is a 3-bit delta, not absolute.
+        if (deltaTo(Colour) > 7)
+          emitSetf(Colour);
+        noteDelta(deltaTo(Colour));
+        build(DAGGER::SEL3, N.DL, In)
+            .addImm(deltaTo(Colour)).addImm(Dst).addImm(C).addImm(T).addImm(F);
+      }
       Cursor = Colour;
       St.AbsForms++;
       noteDst(DstVi, Export, Hand, 1, Colour);
@@ -7582,12 +7708,12 @@ struct Emitter {
       // Mailbox is lane-0 hand 0: placement lane 0, source local,
       // window, fiber (lane 0), or remote from another lane's hand 0.
       bool Fib = L.HandWrite < 0 && L.WindowDesc < 0 &&
-                 L.FibColour >= 0 && (L.FibColour >> 5) == 0;
-      Colour = Fib ? L.FibColour : (Cursor & 31);
+                 L.FibColour >= 0 && laneOfColour(L.FibColour) == 0;
+      Colour = Fib ? L.FibColour : colourOf(0, fiberOfColour(Cursor));
       In.Placement = Colour;
       In.DstValue = -1;
       In.PublishSlot = Slot;
-      int64_t Src = srcOperand(SrcVi, Fib, In, 2, Colour >> 5);
+      int64_t Src = srcOperand(SrcVi, Fib, In, 2, laneOfColour(Colour));
       if (deltaTo(Colour) <= 3) {
         noteDelta(deltaTo(Colour));
         build(DAGGER::ADDI32, N.DL, In)
@@ -7626,7 +7752,7 @@ struct Emitter {
       In.PhaseHand = 15;
       In.PhaseDescId = ~SrcVi;
       In.DstValue = -1;
-      int64_t Src = srcOperand(SrcVi, Fib, In, 2, Colour >> 5);
+      int64_t Src = srcOperand(SrcVi, Fib, In, 2, laneOfColour(Colour));
       emitSetf(Colour);
       MachineInstrBuilder MIB =
           build(DAGGER::STORE_OUTGOING2, N.DL, In);
@@ -7639,22 +7765,22 @@ struct Emitter {
       int SrcVi = valIdx(N.Srcs[0]);
       Loc &L = Locs[SrcVi];
       bool Fib = L.HandWrite < 0 && L.WindowDesc < 0 &&
-                 L.FibColour >= 0 && (L.FibColour >> 5) == 0;
-      Colour = Fib ? L.FibColour : (Cursor & 31);
-      if (!Fib && (Cursor >> 5) != 0)
+                 L.FibColour >= 0 && laneOfColour(L.FibColour) == 0;
+      Colour = Fib ? L.FibColour : colourOf(0, fiberOfColour(Cursor));
+      if (!Fib && laneOfColour(Cursor) != 0)
         emitSetf(Colour); // branch source context is the cursor lane
       In.Placement = -1;
       In.DstValue = -1;
       if (Fib)
         emitSetf(Colour); // BRNZ fib source reads the cursor fiber
-      int64_t Src = srcOperand(SrcVi, Fib, In, 0, Colour >> 5);
-      build(DAGGER::BRNZ, N.DL, In).addImm(Src).addImm(6);
+      int64_t Src = srcOperand(SrcVi, Fib, In, 0, laneOfColour(Colour));
+      build(DAGGER::BRNZ, N.DL, In).addImm(Src).addImm(branchSkipOffset());
       Intent Jmp;
       Jmp.Placement = 0;
       build(DAGGER::JMPX, N.DL, Jmp)
-          .addImm(0).addImm(SrcZero).add(*N.Extra2);
+          .addImm(0).addImm(srcZero()).add(*N.Extra2);
       build(DAGGER::JMPX, N.DL, Jmp)
-          .addImm(0).addImm(SrcZero).add(*N.Extra);
+          .addImm(0).addImm(srcZero()).add(*N.Extra);
       Cursor = 0;
       break;
     }
@@ -7662,15 +7788,15 @@ struct Emitter {
       int SrcVi = valIdx(N.Srcs[0]);
       Loc &L = Locs[SrcVi];
       bool Fib = L.HandWrite < 0 && L.WindowDesc < 0 &&
-                 L.FibColour >= 0 && (L.FibColour >> 5) == 0;
-      Colour = Fib ? L.FibColour : (Cursor & 31);
-      if (!Fib && (Cursor >> 5) != 0)
+                 L.FibColour >= 0 && laneOfColour(L.FibColour) == 0;
+      Colour = Fib ? L.FibColour : colourOf(0, fiberOfColour(Cursor));
+      if (!Fib && laneOfColour(Cursor) != 0)
         emitSetf(Colour); // branch source context is the cursor lane
       In.Placement = -1;
       In.DstValue = -1;
       if (Fib)
         emitSetf(Colour);
-      int64_t Src = srcOperand(SrcVi, Fib, In, 0, Colour >> 5);
+      int64_t Src = srcOperand(SrcVi, Fib, In, 0, laneOfColour(Colour));
       build(DAGGER::JMP48, N.DL, In).addImm(Src).addImm(0);
       Cursor = 0;
       break;
@@ -7691,7 +7817,7 @@ struct Emitter {
         if (L.HandWrite < 0 && L.WindowDesc < 0 && L.FibColour >= 0)
           return L.FibColour;
         if (L.HandWrite >= 0)
-          return L.HandLane * 32 + (Cursor & 31);
+          return colourOf(L.HandLane, fiberOfColour(Cursor));
         return Cursor;
       };
       auto emitPfconf = [&](StreamDescPlan &D) {
@@ -7702,7 +7828,7 @@ struct Emitter {
         PI.StreamKind = 2;
         PI.StreamSlot = D.Slot;
         int64_t Src = srcOperand(valIdx(D.BaseReg), false, PI, 2,
-                                 C >> 5);
+                                 laneOfColour(C));
         build(DAGGER::PFCONF, N.DL, PI)
             .addImm(C).addImm(D.Slot).addImm(Src).addImm(D.Form)
             .addImm(D.Stride).addImm(D.CountField).addImm(D.Intent);
@@ -7726,7 +7852,7 @@ struct Emitter {
           LI.StreamTemplates.push_back(T);
         }
         int64_t Src = srcOperand(valIdx(P.GroupBaseReg), false, LI,
-                                 1, C >> 5);
+                                 1, laneOfColour(C));
         MachineInstrBuilder MIB =
             build(DAGGER::LDESC, N.DL, LI);
         MIB.addImm(C).addImm(Src).addImm(P.N - 1);
@@ -7766,7 +7892,7 @@ struct Emitter {
                  L.FibColour >= 0;
       int C = Fib ? L.FibColour
                   : (L.HandWrite >= 0
-                         ? L.HandLane * 32 + (Cursor & 31)
+                         ? colourOf(L.HandLane, fiberOfColour(Cursor))
                          : Cursor);
       Intent DI;
       DI.DescId = 100000 + N.Idx;
@@ -7782,7 +7908,7 @@ struct Emitter {
       PI.Placement = C;
       PI.PhaseHand = 13;
       PI.PhaseDescId = 100000 + N.Idx;
-      int64_t Src = srcOperand(SrcVi, Fib, PI, 2, C >> 5);
+      int64_t Src = srcOperand(SrcVi, Fib, PI, 2, laneOfColour(C));
       if (deltaTo(C) <= 3) {
         noteDelta(deltaTo(C));
         build(DAGGER::ADDI32, N.DL, PI)
@@ -7888,13 +8014,13 @@ struct Emitter {
     // Phase placement follows the source lane (hands 13-15 global).
     int Colour = Fib ? L.FibColour
                      : (L.HandWrite >= 0
-                            ? L.HandLane * 32 + (Cursor & 31)
+                            ? colourOf(L.HandLane, fiberOfColour(Cursor))
                             : Cursor);
     Intent In;
     In.Placement = Colour;
     In.PhaseHand = Hand;
     In.PhaseDescId = N.Idx;
-    int64_t Src = srcOperand(Vi, Fib, In, 2, Colour >> 5);
+    int64_t Src = srcOperand(Vi, Fib, In, 2, laneOfColour(Colour));
     if (deltaTo(Colour) <= 3) {
       noteDelta(deltaTo(Colour));
       build(DAGGER::ADDI32, N.DL, In)
@@ -7913,7 +8039,7 @@ struct Emitter {
     Loc &L = Locs[Vi];
     int TargetLane = Act.RelayLane;
     bool Fib = L.HandWrite < 0 && L.WindowDesc < 0 &&
-               L.FibColour >= 0 && (L.FibColour >> 5) == TargetLane;
+               L.FibColour >= 0 && laneOfColour(L.FibColour) == TargetLane;
     Intent In;
     In.DstValue = Vi;
     if (Fib && deltaTo(L.FibColour) <= 1) {
@@ -7927,7 +8053,7 @@ struct Emitter {
       Cursor = L.FibColour;
     } else {
       int Colour = Fib ? L.FibColour
-                       : TargetLane * 32 + (Cursor & 31);
+                       : colourOf(TargetLane, fiberOfColour(Cursor));
       In.Placement = Colour;
       int64_t Src = srcOperand(Vi, Fib, In, 2, TargetLane);
       if (deltaTo(Colour) <= 3) {
@@ -7945,10 +8071,10 @@ struct Emitter {
       }
       Cursor = Colour;
     }
-    HandCounter[TargetLane * 16 + Act.RelayHand]++;
+    HandCounter[TargetLane * 64 + Act.RelayHand]++;
     L.Hand = Act.RelayHand;
     L.HandLane = TargetLane;
-    L.HandWrite = HandCounter[TargetLane * 16 + Act.RelayHand];
+    L.HandWrite = HandCounter[TargetLane * 64 + Act.RelayHand];
     L.WindowDesc = -1;
   }
 
@@ -7981,7 +8107,7 @@ struct Emitter {
     In.PhaseHand = 15;
     In.PhaseDescId = ~Vi;
     In.Placement = Colour;
-    int64_t Src = srcOperand(Vi, Fib, In, 2, Colour >> 5);
+    int64_t Src = srcOperand(Vi, Fib, In, 2, laneOfColour(Colour));
     emitSetf(Colour); // STORE_SLOT2 data phase is delta-0 form
     MachineInstrBuilder MIB = build(DAGGER::STORE_SLOT2, DebugLoc(), In);
     MIB.addFrameIndex(Act.SlotFIOverride >= 0 ? Act.SlotFIOverride
@@ -8000,7 +8126,7 @@ struct Emitter {
     // Agreed residence is lane 0; source may be remote (hand 0 of
     // another lane), window, local hand, or lane-0 fiber.
     bool Fib = L.HandWrite < 0 && L.WindowDesc < 0 &&
-               L.FibColour >= 0 && (L.FibColour >> 5) == 0;
+               L.FibColour >= 0 && laneOfColour(L.FibColour) == 0;
     Intent In;
     // Destination identity: the segment value itself when the target is
     // this value, else the phi cross-block identity -(cross+2).
@@ -8015,7 +8141,7 @@ struct Emitter {
           .addImm(deltaTo(L.FibColour)).addImm(Act.Hand);
       Cursor = L.FibColour;
     } else {
-      int Colour = Fib ? L.FibColour : (Cursor & 31);
+      int Colour = Fib ? L.FibColour : colourOf(0, fiberOfColour(Cursor));
       In.Placement = Colour;
       int64_t Src = srcOperand(Vi, Fib, In, 2, 0);
       if (deltaTo(Colour) <= 3) {
@@ -8042,13 +8168,15 @@ struct Emitter {
   void emitPad(Action &Act) {
     // PAD on hands 0-12 advances the cursor lane's hand; agreed
     // establishment pads are lane 0.
-    if (Act.Hand < 13 && (Cursor >> 5) != 0)
-      emitSetf(Cursor & 31);
+    if ((Act.Hand < 13 || Act.Hand > 15) && laneOfColour(Cursor) != 0)
+      emitSetf(colourOf(0, fiberOfColour(Cursor)));
     Intent In;
     In.Placement = -1;
     In.PadHand = Act.Hand;
     In.PadCount = Act.Count;
-    build(DAGGER::PAD, DebugLoc(), In).addImm(Act.Hand).addImm(Act.Count);
+    build(DAGGER::PAD, DebugLoc(), In)
+        .addImm(Act.Hand) // lane 0 in both packings (establishment)
+        .addImm(Act.Count);
     HandCounter[Act.Hand] += Act.Count;
     if (Act.Hand == 13)
       DescCounter += Act.Count; // null load entries occupy result slots
@@ -8059,13 +8187,15 @@ struct Emitter {
     Node &N = S.Nodes[Act.Node];
     Intent In;
     In.DstValue = Vi;
-    int Colour = Act.RelayLane * 32 + (Cursor & 31);
+    int Colour = colourOf(Act.RelayLane, fiberOfColour(Cursor));
     In.Placement = Colour;
     In.DstWrites = exportWrites(N);
     int64_t Dst = dstHand(Act.RelayHand);
     if (N.Kind == VK_LI) {
       int64_t V = N.Imm;
-      if (V >= -(1LL << 25) && V < (1LL << 25)) {
+      if (lim().Exp) {
+        build(DAGGER::LI64, N.DL, In).addImm(Colour).addImm(Dst).addImm(V);
+      } else if (V >= -(1LL << 25) && V < (1LL << 25)) {
         build(DAGGER::LI48, N.DL, In).addImm(Colour).addImm(Dst).addImm(V);
       } else if (V >= -(1LL << 41) && V < (1LL << 41)) {
         build(DAGGER::LI64, N.DL, In).addImm(Colour).addImm(Dst).addImm(V);
@@ -8083,9 +8213,9 @@ struct Emitter {
           SI.Operand = 2; SI.Value = Vi; SI.Kind = 0;
           Sh.Srcs.push_back(SI);
           build(DAGGER::SLLI32, N.DL, Sh)
-              .addImm(0).addImm(Dst).addImm(srcHand(Act.RelayHand, 0))
+              .addImm(0).addImm(Dst).addImm(srcHandLane(Act.RelayLane, Act.RelayHand, 0))
               .addImm(16);
-          HandCounter[Act.RelayLane * 16 + Act.RelayHand]++;
+          HandCounter[Act.RelayLane * 64 + Act.RelayHand]++;
           uint64_t Chunk = (U >> Shift) & 0xFFFF;
           if (Chunk) {
             Intent Or = In;
@@ -8093,12 +8223,12 @@ struct Emitter {
             Or.Srcs.push_back(SI);
             build(DAGGER::ORI48, N.DL, Or)
                 .addImm(Colour).addImm(Dst)
-                .addImm(srcHand(Act.RelayHand, 0))
+                .addImm(srcHandLane(Act.RelayLane, Act.RelayHand, 0))
                 .addImm(static_cast<int64_t>(Chunk));
-            HandCounter[Act.RelayLane * 16 + Act.RelayHand]++;
+            HandCounter[Act.RelayLane * 64 + Act.RelayHand]++;
           }
         }
-        HandCounter[Act.RelayLane * 16 + Act.RelayHand]++; // initial LI write
+        HandCounter[Act.RelayLane * 64 + Act.RelayHand]++; // initial LI write
       }
     } else if (N.Kind == VK_LIADDR) {
       build(DAGGER::LI64, N.DL, In).addImm(Colour).addImm(Dst).add(*N.Extra);
@@ -8122,7 +8252,7 @@ struct Emitter {
         Failed = true;
         return;
       }
-      HandCounter[Act.RelayLane * 16 + Act.RelayHand]++;
+      HandCounter[Act.RelayLane * 64 + Act.RelayHand]++;
       Intent Step = In;
       Step.DstWrites = 1;
       SrcIntent SI;
@@ -8130,7 +8260,7 @@ struct Emitter {
       Step.Srcs.push_back(SI);
       build(N.Op(), N.DL, Step)
           .addImm(Colour).addImm(Dst)
-          .addImm(srcHand(Act.RelayHand, 0)).addImm(N.Imm);
+          .addImm(srcHandLane(Act.RelayLane, Act.RelayHand, 0)).addImm(N.Imm);
     } else if (N.Kind == VK_RDSPEC) {
       SrcIntent SI;
       SI.Operand = 2; SI.Kind = 3;
@@ -8141,14 +8271,15 @@ struct Emitter {
       Failed = true;
       return;
     }
-    if (!(N.Kind == VK_LI && (N.Imm < -(1LL << 41) ||
+    if (lim().Exp ||
+        !(N.Kind == VK_LI && (N.Imm < -(1LL << 41) ||
                               N.Imm >= (1LL << 41))))
-      HandCounter[Act.RelayLane * 16 + Act.RelayHand] +=
+      HandCounter[Act.RelayLane * 64 + Act.RelayHand] +=
         exportWrites(N);
     Loc &L = Locs[Vi];
     L.Hand = Act.RelayHand;
     L.HandLane = Act.RelayLane;
-    L.HandWrite = HandCounter[Act.RelayLane * 16 + Act.RelayHand];
+    L.HandWrite = HandCounter[Act.RelayLane * 64 + Act.RelayHand];
     L.WindowDesc = -1;
     Cursor = Colour;
   }
@@ -8192,11 +8323,11 @@ namespace {
 // and asserts every encoded operand names the intended definition.
 bool checkSegment(Emitter &E,
                   std::map<int, std::pair<int, int>> &ExitState) {
-  // Hand stacks keyed lane*16+hand (hands 0-12 per lane, stage 4d;
-  // agreed entry/exit state is lane 0).
+  // Hand stacks keyed lane*64+hand (agreed entry/exit state is
+  // lane 0, so its key is the hand itself).
   std::map<int, SmallVector<int, 64>> HandStack;
   SmallVector<int, 128> Window;
-  int FiberVal[256];
+  int FiberVal[512]; // 8 lanes x 64 fibers (experimental maximum)
   for (int &F : FiberVal)
     F = -2;
   std::map<int, SmallVector<int, 32>> PhaseQueue;
@@ -8234,6 +8365,37 @@ bool checkSegment(Emitter &E,
       return true;
     if (SI.Kind == 2)
       return Placement >= 0 && FiberVal[Placement] == SI.Value;
+    if (lim().Exp) {
+      // X source field: kind/lane/hand/dist.
+      int Kind = int(Packed) & 3;
+      int Lane = (int(Packed) >> 2) & 15;
+      int Hand = (int(Packed) >> 6) & 63;
+      int Dist = int(Packed >> 12) & 0xFF;
+      if (Kind == 1) // load-result window
+        return SI.Kind == 0 && Dist < int(Window.size()) &&
+               Window[Window.size() - 1 - Dist] == SI.Value;
+      if (Kind == 2) // special (fib names the placement fiber)
+        return Dist == 2
+                   ? Placement >= 0 && FiberVal[Placement] == SI.Value
+                   : true;
+      if (Kind == 3) // fiber register
+        return FiberVal[colourOf(Lane, Dist)] == SI.Value;
+      if (Hand >= 13 && Hand <= 15)
+        return false; // phase hands are not ring sources
+      if (SI.Kind == 4) {
+        if (Placement >= 0 && Lane == laneOfColour(Placement))
+          return false;
+        if (lim().Remote != 2 && Hand != 0)
+          return false;
+      } else if (Placement >= 0 && Lane != laneOfColour(Placement)) {
+        return false;
+      }
+      if (Dist > reachOfHand(Hand))
+        return false;
+      auto &Stack = HandStack[Lane * 64 + Hand];
+      return Dist < int(Stack.size()) &&
+             Stack[Stack.size() - 1 - Dist] == SI.Value;
+    }
     int Hand, Dist;
     if (SI.Kind == 1) {
       Hand = int(Packed >> 3) & 15;
@@ -8252,9 +8414,9 @@ bool checkSegment(Emitter &E,
       int Lane = Hand & 7;
       if (Lane >= int(E.A.LaneCount))
         return false;
-      if (Placement >= 0 && Lane == (Placement >> 5))
+      if (Placement >= 0 && Lane == laneOfColour(Placement))
         return false;
-      auto &Stack = HandStack[Lane * 16 + 0];
+      auto &Stack = HandStack[Lane * 64 + 0];
       return Dist < int(Stack.size()) &&
              Stack[Stack.size() - 1 - Dist] == SI.Value;
     }
@@ -8272,7 +8434,7 @@ bool checkSegment(Emitter &E,
     }
     if (Placement < 0)
       return false;
-    auto &Stack = HandStack[(Placement >> 5) * 16 + Hand];
+    auto &Stack = HandStack[laneOfColour(Placement) * 64 + Hand];
     return Dist < int(Stack.size()) &&
            Stack[Stack.size() - 1 - Dist] == SI.Value;
   };
@@ -8298,19 +8460,23 @@ bool checkSegment(Emitter &E,
       Placement = int(MI->getOperand(3).getImm());
     } else if (Op == DAGGER::ADDR_SLOT_DST) {
       Placement = int(MI->getOperand(2).getImm());
-    } else if (Size == 2 || Size == 4 || Op == DAGGER::SEL3 ||
-               Op == DAGGER::FMA) {
+    } else if (!lim().Exp &&
+               (Size == 2 || Size == 4 || Op == DAGGER::SEL3 ||
+                Op == DAGGER::FMA)) {
       // Delta placement forms (RR3 SEL/FMA included): cursor lane,
       // fiber + delta mod 32.
-      Placement = (Cursor & ~31) |
-                  ((Cursor + int(MI->getOperand(0).getImm())) & 31);
+      Placement = colourOf(laneOfColour(Cursor),
+                           (fiberOfColour(Cursor) +
+                            int(MI->getOperand(0).getImm())) &
+                               31);
     } else {
-      Placement = int(MI->getOperand(0).getImm()) & 0xFF;
+      Placement = int(MI->getOperand(0).getImm()) &
+                  (lim().Exp ? 0x1FF : 0xFF);
     }
     if (In.Placement >= 0 && Placement != In.Placement)
       return false;
     // Lane legality: no placement names an unimplemented lane.
-    if (Placement >= 0 && (Placement >> 5) >= int(E.A.LaneCount))
+    if (Placement >= 0 && laneOfColour(Placement) >= int(E.A.LaneCount))
       return false;
     // ABI boundary order: captures before publishes, publishes
     // descending (ruling 36). Generalised (2026-12-22): captures
@@ -8328,11 +8494,11 @@ bool checkSegment(Emitter &E,
       if (In.PublishSlot >= LastPublishSlot)
         return false;
       LastPublishSlot = In.PublishSlot;
-      if (Placement < 0 || (Placement >> 5) != 0)
+      if (Placement < 0 || laneOfColour(Placement) != 0)
         return false; // mailbox publish is lane 0
     }
     // Source operands read pre-instruction state. Branch sources are
-    // operand 0 and may name the placement fiber through SrcFib.
+    // operand 0 and may name the placement fiber through srcFib().
     for (SrcIntent &SI : In.Srcs) {
       int64_t Packed = SI.Operand >= 0 ? MI->getOperand(SI.Operand).getImm()
                                        : 0;
@@ -8353,7 +8519,7 @@ bool checkSegment(Emitter &E,
           int(MI->getOperand(2).getImm()) != In.DescStream ||
           int(MI->getOperand(3).getImm()) != In.DescKind)
         return false;
-      if (In.DescStream < 0 || In.DescStream > 7)
+      if (In.DescStream < 0 || In.DescStream > lim().Stream)
         return false;
       if (In.DescKind == 3 &&
           (In.DescMode != 0 || In.DescDep != 0 || In.DescReuse))
@@ -8370,21 +8536,22 @@ bool checkSegment(Emitter &E,
         if (In.DescDep != 0)
           return false; // dep MBZ for none/unknown
       } else if (In.DescMode == 2) {
-        if (In.DescDep < 0 || In.DescDep > 63)
+        if (In.DescDep < 0 || In.DescDep > lim().DepMax)
           return false;
       } else if (In.DescMode == 3) {
-        if (In.DescDep < 0 || In.DescDep > 15)
-          return false; // chained dep[3:0] class, dep[5:4] MBZ
+        if (In.DescDep < 0 || In.DescDep >= lim().Alias)
+          return false; // chained dep is the alias class
       } else {
         return false;
       }
       if (In.DescReuse &&
-          (In.DescOffset < -256 || In.DescOffset > 255))
+          (In.DescOffset < -lim().OffsetMax ||
+           In.DescOffset >= lim().OffsetMax))
         return false;
     }
     if (Op == DAGGER::STOP16 || Op == DAGGER::STOPX) {
-      if (In.DescClass < 0 || In.DescClass > 15 || In.DescLink < 0 ||
-          In.DescLink > 63)
+      if (In.DescClass < 0 || In.DescClass >= lim().Alias ||
+          In.DescLink < 0 || In.DescLink > lim().LinkMax)
         return false;
       if (Op == DAGGER::STOP16) {
         if (In.DescReuse || In.DescLink > 2 ||
@@ -8398,7 +8565,8 @@ bool checkSegment(Emitter &E,
         return false;
       }
       if (In.DescReuse &&
-          (In.DescOffset < -256 || In.DescOffset > 255))
+          (In.DescOffset < -lim().OffsetMax ||
+           In.DescOffset >= lim().OffsetMax))
         return false;
     }
     // Descriptor / phase ordinal pairing. Reuse descriptors consume
@@ -8420,7 +8588,7 @@ bool checkSegment(Emitter &E,
         return false;
       PhaseQueue[13].erase(PhaseQueue[13].begin());
       Window.push_back(In.DstValue);
-      HandStack[(Placement >> 5) * 16 + 3].push_back(-1);
+      HandStack[laneOfColour(Placement) * 64 + 3].push_back(-1);
     } else if (Op == DAGGER::STORE_SLOT2 ||
                Op == DAGGER::STORE_OUTGOING2) {
       PhaseQueue[14].push_back(In.DescId);
@@ -8430,35 +8598,41 @@ bool checkSegment(Emitter &E,
         return false;
       PhaseQueue[15].erase(PhaseQueue[15].begin());
       PhaseQueue[14].erase(PhaseQueue[14].begin());
-      HandStack[(Placement >> 5) * 16 + 3].push_back(-1);
+      HandStack[laneOfColour(Placement) * 64 + 3].push_back(-1);
     } else if (In.PhaseHand != 0) {
       auto &Q = PhaseQueue[In.PhaseHand];
       if (Q.empty() || Q.front() != In.PhaseDescId)
         return false;
       Q.erase(Q.begin());
       int64_t Dst = MI->getOperand(1).getImm();
-      if ((Dst >> 4) != 2 || (Dst & 15) != In.PhaseHand)
+      if (lim().Exp) {
+        if (xDstMode(Dst) != 3 || xDstHand(Dst) != In.PhaseHand)
+          return false;
+      } else if ((Dst >> 4) != 2 || (Dst & 15) != In.PhaseHand) {
         return false;
+      }
     }
     // PAD: null writes advancing the hand frontier. Hand 13 mints
     // null load entries (result slots, no phase ordinal); hand 14
     // mints null store pairs (STA/STD advance, no frontier update);
     // hand 15 is illegal.
     if (Op == DAGGER::PAD) {
-      int Hand = int(MI->getOperand(0).getImm());
+      int Hand = int(MI->getOperand(0).getImm()) & 63;
+      int PadLane = lim().Exp ? int(MI->getOperand(0).getImm()) >> 6
+                              : laneOfColour(Cursor);
       int Count = int(MI->getOperand(1).getImm());
       if (Hand != In.PadHand || Count != In.PadCount || Hand == 15 ||
-          Count < 1 || Count > 31)
+          Count < 1 || Count > (lim().Exp ? 255 : 31))
         return false;
       for (int I = 0; I < Count; ++I) {
         if (Hand == 13)
           Window.push_back(-1);
-        else if (Hand < 13) {
-          // PAD advances the cursor lane's hand; establishment
-          // pads are lane 0 (emitter re-bases the cursor).
-          HandStack[(Cursor >> 5) * 16 + Hand].push_back(-1);
-          noteHandWrite(Cursor >> 5, Hand);
-          if ((Cursor >> 5) == 0 && Hand == 0)
+        else if (Hand < 13 || Hand > 15) {
+          // PAD advances the named lane's hand; establishment pads
+          // are lane 0 (emitter re-bases the cursor).
+          HandStack[PadLane * 64 + Hand].push_back(-1);
+          noteHandWrite(PadLane, Hand);
+          if (PadLane == 0 && Hand == 0)
             Hand0Written = true;
         }
       }
@@ -8470,7 +8644,7 @@ bool checkSegment(Emitter &E,
     if (Op == DAGGER::PUSH16 || Op == DAGGER::POP16) {
       int Sys = int(MI->getOperand(0).getImm());
       int Lo = Op == DAGGER::PUSH16 ? 6 : 14;
-      if (Sys < Lo || Sys > Lo + 7 || In.StreamRegion < 0)
+      if (Sys < Lo || Sys > Lo + streamCap() || In.StreamRegion < 0)
         return false;
       StreamRegionPlan &P = E.A.StreamRegions[In.StreamRegion];
       if (Sys - Lo + 1 != P.N)
@@ -8479,7 +8653,7 @@ bool checkSegment(Emitter &E,
     if (Op == DAGGER::PFCONF) {
       int Slot = int(MI->getOperand(1).getImm());
       int Form = int(MI->getOperand(3).getImm());
-      if (Slot < 1 || Slot > 7 || Form < 0 || Form > 1 ||
+      if (Slot < 1 || Slot > streamCap() || Form < 0 || Form > 1 ||
           Slot != In.StreamSlot || In.StreamRegion < 0)
         return false;
       StreamRegionPlan &P = E.A.StreamRegions[In.StreamRegion];
@@ -8522,25 +8696,36 @@ bool checkSegment(Emitter &E,
         int Hand = int(MI->getOperand(1).getImm());
         if (Placement < 0)
           return false;
-        HandStack[(Placement >> 5) * 16 + Hand].push_back(In.DstValue);
-        noteHandWrite(Placement >> 5, Hand);
-        if ((Placement >> 5) == 0 && Hand == 0)
+        HandStack[laneOfColour(Placement) * 64 + Hand].push_back(In.DstValue);
+        noteHandWrite(laneOfColour(Placement), Hand);
+        if (laneOfColour(Placement) == 0 && Hand == 0)
           Hand0Written = true;
-      } else if (Size == 2) { // CHAIN forms: fiber register only
+      } else if (Size == 2 && !lim().Exp) { // CHAIN: fiber only
         if (Placement >= 0)
           FiberVal[Placement] = In.DstValue;
       } else {
         int DstOp = Op == DAGGER::ADDR_SLOT_DST ? 3 : 1;
         int64_t Dst = MI->getOperand(DstOp).getImm();
-        int Mode = int(Dst >> 4), Payload = int(Dst & 15);
+        // Normalise to (fiber?, hand or -1).
+        bool Fiber;
+        int Payload;
+        if (lim().Exp) {
+          int Mode = xDstMode(Dst);
+          Fiber = Mode == 1 || Mode == 2 || Mode == 5;
+          Payload = Mode == 2 || Mode == 3 ? xDstHand(Dst) : -1;
+        } else {
+          int Mode = int(Dst >> 4);
+          Fiber = Mode == 0 || Mode == 1;
+          Payload = Mode == 1 || Mode == 2 ? int(Dst & 15) : -1;
+        }
         for (int W = 0; W < In.DstWrites; ++W) {
-          if (Mode == 0 || Mode == 1) {
-            if (Placement >= 0)
-              FiberVal[Placement] = In.DstValue;
-          }
-          if (Mode == 1 || Mode == 2) {
-            int Lane = Placement >= 0 ? (Placement >> 5) : 0;
-            HandStack[Payload < 13 ? Lane * 16 + Payload : Payload]
+          if (Fiber && Placement >= 0)
+            FiberVal[Placement] = In.DstValue;
+          if (Payload >= 0) {
+            int Lane = Placement >= 0 ? laneOfColour(Placement) : 0;
+            HandStack[Payload < 13 || Payload > 15
+                          ? Lane * 64 + Payload
+                          : Payload]
                 .push_back(In.DstValue);
             noteHandWrite(Lane, Payload);
             if (Lane == 0 && Payload == 0)
@@ -8640,7 +8825,7 @@ bool checkStreams(Allocator &A,
       }
       for (auto &T : D.Triggers) {
         Node &TN = A.Segments[T.first].Nodes[T.second];
-        if (TN.StreamId < 1 || TN.StreamId > 7 ||
+        if (TN.StreamId < 1 || TN.StreamId > streamCap() ||
             TN.StreamRegion != Ri ||
             int(TN.Aux & 0xFF) != D.Bytes) {
           FailedSeg = T.first;
@@ -8867,13 +9052,13 @@ void expandNodeMemoryHome(Allocator &A, Segment &S, Node &N,
   }
   case VK_BRCOND:
     loadWindow(N.Srcs[0]);
-    emit(MBB, It, DL, DAGGER::BRNZ, {srcWindow(), 6});
+    emit(MBB, It, DL, DAGGER::BRNZ, {srcWindow(), branchSkipOffset()});
     BuildMI(MBB, It, DL, MBB.getParent()->getSubtarget().getInstrInfo()->get(
                              DAGGER::JMPX))
-        .addImm(0).addImm(SrcZero).add(*N.Extra2);
+        .addImm(0).addImm(srcZero()).add(*N.Extra2);
     BuildMI(MBB, It, DL, MBB.getParent()->getSubtarget().getInstrInfo()->get(
                              DAGGER::JMPX))
-        .addImm(0).addImm(SrcZero).add(*N.Extra);
+        .addImm(0).addImm(srcZero()).add(*N.Extra);
     break;
   case VK_BRIND:
     loadToHand(N.Srcs[0], 1);
@@ -9018,7 +9203,7 @@ bool DAGGERAllocPass::runOnMachineFunction(MachineFunction &MF) {
                 MO.setMBB(New);
           BuildMI(*New, New->end(), DebugLoc(),
                   MF.getSubtarget().getInstrInfo()->get(DAGGER::JMPX))
-              .addImm(0).addImm(SrcZero).addMBB(Succ);
+              .addImm(0).addImm(srcZero()).addMBB(Succ);
           StreamPopBlocks.insert(New);
           StreamPopPred[New] = Pred;
           CumulativeStreamSplitEdges++;
