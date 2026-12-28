@@ -322,6 +322,10 @@ struct Stats {
   // Stage 4d multi-lane statistics. Cut/imbalance/load are scaled
   // integers (x1000 / x100 / x100) for the merge-by-sum stats path.
   long SegmentsMulti = 0, SegmentsDeclined = 0, LaneFallback = 0;
+  // Decline-reason split (section 17 diagnosis; primary reason in
+  // gate order, counters only, no acceptance change).
+  long DeclineNoOfflane = 0, DeclineInfeasible = 0;
+  long DeclineMakespan = 0, DeclineImbalance = 0;
   long RemoteReads = 0, Imports = 0, ForkExports = 0, Hand0Exports = 0;
   long CutMilli = 0, ImbalanceCenti = 0, LaneLoad0Centi = 0;
   long LaneLoad1Centi = 0, LaneLoadOtherCenti = 0, LanesUsedMax = 0;
@@ -1313,6 +1317,14 @@ struct Allocator {
     if (!AnyOffLane0 || !feasible(Assign) ||
         Max + Cut > 0.85 * Total || (Mean > 0 && Max / Mean > 1.4)) {
       St.SegmentsDeclined++;
+      if (!AnyOffLane0)
+        St.DeclineNoOfflane++;
+      else if (!feasible(Assign))
+        St.DeclineInfeasible++;
+      else if (Max + Cut > 0.85 * Total)
+        St.DeclineMakespan++;
+      else
+        St.DeclineImbalance++;
       return;
     }
     for (int I = 0; I < NC; ++I)
@@ -10036,6 +10048,10 @@ bool DAGGERAllocPass::runOnMachineFunction(MachineFunction &MF) {
              << " aligned_chained=" << St.AlignedChained
              << " segments_multi=" << St.SegmentsMulti
              << " segments_declined=" << St.SegmentsDeclined
+             << " decline_noofflane=" << St.DeclineNoOfflane
+             << " decline_infeasible=" << St.DeclineInfeasible
+             << " decline_makespan=" << St.DeclineMakespan
+             << " decline_imbalance=" << St.DeclineImbalance
              << " lane_fallback=" << St.LaneFallback
              << " remote_reads=" << St.RemoteReads
              << " imports=" << St.Imports
