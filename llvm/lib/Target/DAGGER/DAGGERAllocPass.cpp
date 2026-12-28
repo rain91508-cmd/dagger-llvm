@@ -173,6 +173,44 @@ static cl::opt<unsigned> AllocStreamMinTrip(
 static cl::opt<unsigned> AllocStreamMinFootprint(
     "dagger-alloc-stream-min-footprint", cl::init(64),
     cl::desc("DAGGER stage 4e minimum pattern footprint in bytes"));
+// Section 19 compiler recovery of the 2-lane relay copies
+// (experimental-encoding.md section 18.3 items 2-3). Relay charge:
+// predicted fork/import relay copies are charged in the partition
+// objective and acceptance gate, scaled by loop depth (dynamic
+// weight), so hot-relay segments decline or re-place when the relay
+// traffic exceeds the parallelism gain. Remote agreed: agreed
+// (capture/entry/cross-block) residence prefers remote-readable
+// hands at assignment time, and a fork-export that still fires
+// targets a remote-readable non-hand-0 hand instead of hand 0
+// (no mailbox capture-slot shift). Flags are bisection switches in
+// the contract/streams pattern; defaults are the section 19 form.
+static cl::opt<bool> AllocRelayCharge(
+    "dagger-alloc-relay-charge", cl::init(true),
+    cl::desc("DAGGER section 19: charge predicted relay copies in "
+             "the lane partition objective/gate"));
+static cl::opt<int> AllocRelayFreeForks(
+    "dagger-alloc-relay-free-forks", cl::init(0),
+    cl::desc("DAGGER section 19: predicted fork copies per "
+             "segment charged at zero (density threshold)"));
+static cl::opt<double> AllocRelayWeight(
+    "dagger-alloc-relay-weight", cl::init(1.0),
+    cl::desc("DAGGER section 19: relay-charge weight per predicted "
+             "fork copy (import copies charge half)"));
+static cl::opt<bool> AllocRemoteAgreed(
+    "dagger-alloc-remote-agreed", cl::init(true),
+    cl::desc("DAGGER section 19: prefer remote-readable hands for "
+             "agreed cross-block residence"));
+static cl::opt<int> AllocRemoteAgreedPenalty(
+    "dagger-alloc-remote-agreed-penalty", cl::init(64),
+    cl::desc("DAGGER section 19: agreed-assignment cost penalty "
+             "for a non-remote-readable hand"));
+static cl::opt<bool> AllocForkRemoteHand(
+    "dagger-alloc-fork-remote-hand", cl::init(true),
+    cl::desc("DAGGER section 19: fork-export to a remote-readable "
+             "non-hand-0 hand when one exists"));
+static cl::opt<bool> AllocDumpPartition(
+    "dagger-alloc-dump-partition", cl::init(false),
+    cl::desc("Dump per-segment partition gate lines (section 19)"));
 
 namespace llvm {
 namespace daggeralloc {
@@ -325,8 +363,13 @@ struct Stats {
   // Decline-reason split (section 17 diagnosis; primary reason in
   // gate order, counters only, no acceptance change).
   long DeclineNoOfflane = 0, DeclineInfeasible = 0;
-  long DeclineMakespan = 0, DeclineImbalance = 0;
+  long DeclineMakespan = 0, DeclineImbalance = 0, DeclineRelay = 0;
   long RemoteReads = 0, Imports = 0, ForkExports = 0, Hand0Exports = 0;
+  // Section 19: predicted relays on accepted segments (plain and
+  // activity-weighted by 10^min(depth,3)), agreed residence split.
+  long PredFork = 0, PredImport = 0;
+  long PredForkAct = 0, PredImportAct = 0;
+  long AgreedRemote = 0, AgreedNonRemote = 0;
   long CutMilli = 0, ImbalanceCenti = 0, LaneLoad0Centi = 0;
   long LaneLoad1Centi = 0, LaneLoadOtherCenti = 0, LanesUsedMax = 0;
   long LaneActivity = 0;
@@ -1123,6 +1166,15 @@ struct Allocator {
       SmallVector<std::pair<int, int>, 4> Cons;
       bool Remat;
       int ProdIdx, LastConsIdx;
+      // Section 19 relay prediction. ForkResidence: the value's
+      // lane-0 residence is not remote-readable (agreed/entry hand
+      // above the remote set, or a capture value when no
+      // remote-readable free hand exists), so cross-lane
+      // consumption from a lane-0 producer forces a fork-export
+      // copy. LiveJoin: a lane-0 join use remains, which blocks
+      // the scheduler import-once copy.
+      bool ForkResidence = false;
+      bool LiveJoin = false;
     };
     SmallVector<Edge, 64> Edges;
     for (Value &V : S.Values) {
@@ -1150,6 +1202,19 @@ struct Allocator {
       }
       if (V.LiveOut || V.CrossIdx >= 0 || V.ExitUse)
         Cons[-1]++; // join back to agreed lane-0 residence
+      // Import-once is blocked only by a remaining lane-0 use
+      // (exit establishment / live-out store), not by agreed
+      // residence alone (Scheduler::remainingConsumerLanes).
+      E.LiveJoin = V.LiveOut || V.ExitUse;
+      // Section 19: residence the consumer would read from.
+      if (V.CrossIdx >= 0 &&
+          Cross[V.CrossIdx].Res == CrossVal::HandRes &&
+          !remoteReadableHand(Cross[V.CrossIdx].AgreedHand))
+        E.ForkResidence = true; // entry/agreed hand not readable
+      else if (V.Producer >= 0 &&
+               S.Nodes[V.Producer].Kind == VK_CAPTURE &&
+               !anyRemoteReadableFreeHand())
+        E.ForkResidence = true; // capture cannot export to hand 0
       if (Cons.empty())
         continue;
       for (auto &KV : Cons)
@@ -1180,6 +1245,55 @@ struct Allocator {
       }
       return Cut;
     };
+    // Section 19: predicted relay copies under an assignment.
+    // Fork: cross-lane consumption of a value whose lane-0
+    // residence is not remote-readable (producer on lane 0; a
+    // producer placed off lane 0 exports to a readable hand on
+    // its own lane instead). Import: every consumer on one other
+    // lane, at least two of them, no lane-0 join remaining -- the
+    // scheduler import-once copy (scheduleNode). Rematerialisable
+    // values recompute instead of importing and are not charged.
+    auto relayOf = [&](const SmallVector<int, 32> &Assign) {
+      int Fork = 0, Import = 0;
+      for (Edge &E : Edges) {
+        int PL = laneOf(Assign, E.Prod);
+        std::map<int, int> PerLane;
+        for (auto &C : E.Cons) {
+          int L = laneOf(Assign, C.first);
+          if (L != PL)
+            PerLane[L] += C.second;
+        }
+        if (PerLane.empty())
+          continue;
+        if (E.ForkResidence && PL == 0)
+          Fork++;
+        int ConsUnits = 0;
+        for (auto &C : E.Cons)
+          if (C.first >= 0)
+            ConsUnits++;
+        if (!E.Remat && !E.LiveJoin && PerLane.size() == 1 &&
+            PerLane.begin()->second >= 2 && ConsUnits == 1)
+          Import++;
+      }
+      return std::pair<int, int>(Fork, Import);
+    };
+    // Dynamic weight: a relay copy in a hot segment executes per
+    // iteration and consumes the global fetch/dispatch width the
+    // makespan proxy does not price (section 17: dispatch/fetch
+    // are the top drains at 2 lanes), so the charge scales with
+    // loop depth. Fork copies are pure extra instructions;
+    // import copies replace at least two remote reads and charge
+    // half.
+    int Depth = LoopDepth[S.MBB];
+    double HotFactor = 1.0 + std::min(Depth, 2);
+    auto relayCharge = [&](const SmallVector<int, 32> &Assign) {
+      if (!AllocRelayCharge)
+        return 0.0;
+      auto R = relayOf(Assign);
+      int ChargedFork = std::max(0, R.first - AllocRelayFreeForks);
+      return AllocRelayWeight * HotFactor *
+             (ChargedFork + 0.5 * R.second);
+    };
     auto loadsOf = [&](const SmallVector<int, 32> &Assign) {
       SmallVector<double, 8> Loads(K, 0.0);
       Loads[0] += Pinned0;
@@ -1187,14 +1301,19 @@ struct Allocator {
         Loads[Assign[I]] += ChainW[I];
       return Loads;
     };
-    auto objective = [&](const SmallVector<int, 32> &Assign) {
+    auto objectiveMode = [&](const SmallVector<int, 32> &Assign,
+                             bool Charge) {
       auto Loads = loadsOf(Assign);
       double Total = 0.0, Max = 0.0;
       for (double L : Loads) {
         Total += L;
         Max = std::max(Max, L);
       }
-      return cutOf(Assign) + 0.5 * std::max(0.0, Max - Total / K);
+      return cutOf(Assign) + (Charge ? relayCharge(Assign) : 0.0) +
+             0.5 * std::max(0.0, Max - Total / K);
+    };
+    auto objective = [&](const SmallVector<int, 32> &Assign) {
+      return objectiveMode(Assign, true);
     };
     // reachMax() feasibility estimate: intervening hand-0 exports on the
     // producer lane between producer and last consumer (node order
@@ -1246,54 +1365,72 @@ struct Allocator {
       }
       return true;
     };
-    // Greedy assignment, heaviest chain first.
+    // Greedy assignment, heaviest chain first, then FM
+    // refinement: best feasible single-chain move until none
+    // improves J. reachMax()-violating moves are rejected
+    // outright. Two seeds (section 19): the relay charge makes
+    // the first chain move off lane 0 look expensive in
+    // isolation, so greedy+FM under the full objective can
+    // stick at the all-lane-0 local optimum even when the
+    // split objective is far lower (the wide-DAG directed
+    // test: split J 26 vs all-lane-0 J 42, greedy found
+    // neither). Seed B optimises cut+imbalance only, then FM
+    // refines under the full objective; the better full
+    // objective wins.
     SmallVector<int, 32> Order;
     for (int I = 0; I < NC; ++I)
       if (!Pinned[I])
         Order.push_back(I);
     llvm::sort(Order, [&](int A, int B) { return ChainW[A] > ChainW[B]; });
-    SmallVector<int, 32> Assign(NC, 0);
-    std::set<int> Assigned;
-    for (int C : Order) {
-      int BestLane = 0;
-      double BestJ = 1e100;
-      for (int L = 0; L < K; ++L) {
-        Assign[C] = L;
-        double J = objective(Assign);
-        if (J < BestJ) {
-          BestJ = J;
-          BestLane = L;
+    auto fmRefine = [&](SmallVector<int, 32> Assign, bool Charge) {
+      double CurJ = objectiveMode(Assign, Charge);
+      for (int Pass = 0; Pass < 64; ++Pass) {
+        int BestChain = -1, BestLane = -1;
+        double BestJ = CurJ;
+        for (int C : Order) {
+          int Orig = Assign[C];
+          for (int L = 0; L < K; ++L) {
+            if (L == Orig)
+              continue;
+            Assign[C] = L;
+            double J = objectiveMode(Assign, Charge);
+            if (J < BestJ - 1e-9 && feasible(Assign)) {
+              BestJ = J;
+              BestChain = C;
+              BestLane = L;
+            }
+          }
+          Assign[C] = Orig;
         }
+        if (BestChain < 0)
+          break;
+        Assign[BestChain] = BestLane;
+        CurJ = BestJ;
       }
-      Assign[C] = BestLane;
-      Assigned.insert(C);
-    }
-    (void)Assigned;
-    // FM refinement: best feasible single-chain move until none
-    // improves J. reachMax()-violating moves are rejected outright.
-    double CurJ = objective(Assign);
-    for (int Pass = 0; Pass < 64; ++Pass) {
-      int BestChain = -1, BestLane = -1;
-      double BestJ = CurJ;
+      return Assign;
+    };
+    auto greedySeed = [&](bool Charge) {
+      SmallVector<int, 32> Assign(NC, 0);
       for (int C : Order) {
-        int Orig = Assign[C];
+        int BestLane = 0;
+        double BestJ = 1e100;
         for (int L = 0; L < K; ++L) {
-          if (L == Orig)
-            continue;
           Assign[C] = L;
-          double J = objective(Assign);
-          if (J < BestJ - 1e-9 && feasible(Assign)) {
+          double J = objectiveMode(Assign, Charge);
+          if (J < BestJ) {
             BestJ = J;
-            BestChain = C;
             BestLane = L;
           }
         }
-        Assign[C] = Orig;
+        Assign[C] = BestLane;
       }
-      if (BestChain < 0)
-        break;
-      Assign[BestChain] = BestLane;
-      CurJ = BestJ;
+      return fmRefine(Assign, Charge);
+    };
+    SmallVector<int, 32> Assign = greedySeed(true);
+    if (AllocRelayCharge) {
+      SmallVector<int, 32> SeedB = fmRefine(greedySeed(false), true);
+      if (objective(SeedB) < objective(Assign) - 1e-9)
+        Assign = SeedB;
     }
     auto Loads = loadsOf(Assign);
     double Total = 0.0, Max = 0.0;
@@ -1314,8 +1451,19 @@ struct Allocator {
     long Activity = 1;
     for (int I = 0, D = std::min(LoopDepth[S.MBB], 3); I < D; ++I)
       Activity *= 10;
+    double Relay = relayCharge(Assign);
+    auto Pred = relayOf(Assign);
+    if (AllocDumpPartition)
+      errs() << "DAGGER-PART fn=" << MF.getName() << " seg=" << S.SegIdx
+             << " depth=" << Depth << " total=" << Total
+             << " max=" << Max << " cut=" << Cut
+             << " fork=" << Pred.first << " import=" << Pred.second
+             << " charge=" << Relay
+             << " offlane=" << (AnyOffLane0 ? 1 : 0)
+             << " feasible=" << (feasible(Assign) ? 1 : 0) << "\n";
     if (!AnyOffLane0 || !feasible(Assign) ||
-        Max + Cut > 0.85 * Total || (Mean > 0 && Max / Mean > 1.4)) {
+        Max + Cut + Relay > 0.85 * Total ||
+        (Mean > 0 && Max / Mean > 1.4)) {
       St.SegmentsDeclined++;
       if (!AnyOffLane0)
         St.DeclineNoOfflane++;
@@ -1323,10 +1471,16 @@ struct Allocator {
         St.DeclineInfeasible++;
       else if (Max + Cut > 0.85 * Total)
         St.DeclineMakespan++;
+      else if (Max + Cut + Relay > 0.85 * Total)
+        St.DeclineRelay++; // would pass without the relay charge
       else
         St.DeclineImbalance++;
       return;
     }
+    St.PredFork += Pred.first;
+    St.PredImport += Pred.second;
+    St.PredForkAct += Activity * Pred.first;
+    St.PredImportAct += Activity * Pred.second;
     for (int I = 0; I < NC; ++I)
       S.Chains[I].Lane = Assign[I];
     S.MultiLane = true;
@@ -2294,7 +2448,60 @@ struct Allocator {
         return 0;
       return *Cross[Ci].LiveSegs.rbegin() - *Cross[Ci].LiveSegs.begin();
     };
-    llvm::sort(Order, [&](int A, int B) { return span(A) > span(B); });
+    // Section 19 cross-lane demand estimate, computed before
+    // partitioning exists: a value consumed in a hot segment
+    // large enough to partition (live nodes >= 8, the gate
+    // eligibility floor) may be read cross-lane there, so its
+    // agreed residence should be remote-readable. Forcing every
+    // agreed value remote concentrates agreed writes on the
+    // remote-readable hands and pays establishment
+    // republishes/pads exceeding the fork copies saved
+    // (measured, section 19); demand values assign first and
+    // take the penalty, the rest spread over all free hands.
+    auto crossDemand = [&](int Ci) {
+      if (!AllocRemoteAgreed || LaneCount < 2)
+        return false;
+      CrossVal &CV = Cross[Ci];
+      SmallVector<int, 8> Segs(CV.ConsumerSegs.begin(),
+                               CV.ConsumerSegs.end());
+      if (CV.ProducerSeg >= 0)
+        Segs.push_back(CV.ProducerSeg);
+      for (int Si : Segs) {
+        Segment &S = Segments[Si];
+        if (LoopDepth[S.MBB] < 1)
+          continue;
+        int Live = 0;
+        for (Node &N : S.Nodes)
+          if (!N.Dropped)
+            Live++;
+        if (Live < 8)
+          continue;
+        for (Value &V : S.Values)
+          if (V.CrossIdx == Ci && !V.Consumers.empty())
+            return true;
+      }
+      return false;
+    };
+    std::map<int, bool> Demand;
+    for (int Ci : Order)
+      Demand[Ci] = crossDemand(Ci);
+    // Capacity scaling: with few remote-readable free hands the
+    // demand penalty concentrates agreed writes on them and
+    // establishment republishes exceed the fork copies saved
+    // (remotehands=4 measured, section 19), so the effective
+    // penalty scales with the remote-readable free pool, full
+    // at the candidate pool of nine.
+    int RemoteFree = 0;
+    for (int H : lim().FreeHands)
+      if (remoteReadableHand(H))
+        RemoteFree++;
+    int EffectivePenalty =
+        AllocRemoteAgreedPenalty * std::min(RemoteFree, 9) / 9;
+    llvm::sort(Order, [&](int A, int B) {
+      if (Demand[A] != Demand[B])
+        return Demand[A];
+      return span(A) > span(B);
+    });
     for (int Ci : Order) {
       CrossVal &CV = Cross[Ci];
       std::set<int> Forbidden = forbiddenHands(CV);
@@ -2307,6 +2514,18 @@ struct Allocator {
         // below reach=8 (section 15.1). No slot -> homed below.
         for (int D = 0; D <= std::min(15, reachMax()); ++D) {
           int Cost = D * 16;
+          // Section 19: agreed residence on a non-remote-readable
+          // hand forces a fork-export copy at every cross-lane
+          // consumption (section 18); stacking distance on a
+          // remote-readable hand is free at the producer (DUAL
+          // destination). The penalty (64 at the candidate
+          // pool, capacity-scaled below) outweighs stacking
+          // distance up to 4 on a remote-readable hand. Inert at
+          // the endpoint (all hands readable), at one lane, and
+          // under the current encoding (every free hand is
+          // non-readable, so the penalty is uniform).
+          if (Demand[Ci] && !remoteReadableHand(H))
+            Cost += EffectivePenalty;
           bool Collision = false;
           for (CrossVal &Other : Cross) {
             if (&Other == &CV || Other.Res != CrossVal::HandRes ||
@@ -2335,6 +2554,10 @@ struct Allocator {
       } else {
         CV.AgreedHand = BestHand;
         CV.AgreedDist = BestDist;
+        if (remoteReadableHand(BestHand))
+          St.AgreedRemote++;
+        else
+          St.AgreedNonRemote++;
       }
     }
     for (CrossVal &CV : Cross) {
@@ -4366,18 +4589,50 @@ struct Scheduler {
     }
     int BestHand = -1;
     if (ToHand0) {
-      if (V.Hand == 0 && V.HandLane == CurLane &&
-          HandCounter[CurLane * 64] - V.HandWriteIdx <= 27 &&
-          V.Producer != -3) {
-        // Already exported and in reach; a refresh is only needed
-        // when expiry actually threatens, which the caller knows.
-        // Fall through and refresh anyway: remedyBeforeWrite calls
-        // here precisely because the next write would expire it.
-      }
-      BestHand = 0;
       TargetLane = CurLane;
-      if (TargetLane == 0 && pendingCapture())
-        return false; // would shift pending mailbox capture slots
+      // Section 19: fork to a remote-readable non-hand-0 hand
+      // when one exists -- the copy is still paid, but it does
+      // not shift pending mailbox capture slots, does not queue
+      // behind captures, and does not age the hand-0 ring.
+      // Quietest such hand, expiring no other pending value.
+      if (AllocForkRemoteHand && anyRemoteReadableFreeHand()) {
+        int BestScore = INT_MAX;
+        for (int H : lim().FreeHands) {
+          if (!remoteReadableHand(H))
+            continue;
+          if (TargetLane == CurLane && H == V.Hand &&
+              V.HandWriteIdx >= 0)
+            continue;
+          int Pending = 0;
+          bool ExpiresOther = false;
+          for (int I = 0, E = S.Values.size(); I < E; ++I) {
+            Value &O = S.Values[I];
+            if (I == Vi || !O.Produced || RemainingUses[I] == 0 ||
+                O.Homed)
+              continue;
+            if (O.Hand == H && O.HandLane == TargetLane &&
+                O.HandWriteIdx >= 0) {
+              Pending++;
+              if (HandCounter[TargetLane * 64 + H] + 1 -
+                      O.HandWriteIdx >
+                  reachOf(H))
+                ExpiresOther = true;
+            }
+          }
+          if (ExpiresOther)
+            continue;
+          int Score = Pending * 1024 + HandCounter[TargetLane * 64 + H];
+          if (Score < BestScore) {
+            BestScore = Score;
+            BestHand = H;
+          }
+        }
+      }
+      if (BestHand < 0) {
+        BestHand = 0;
+        if (TargetLane == 0 && pendingCapture())
+          return false; // would shift pending mailbox capture slots
+      }
     } else {
       // Quietest free hand on the target lane, provided the relay
       // write itself expires no other pending value on that hand.
@@ -10052,6 +10307,13 @@ bool DAGGERAllocPass::runOnMachineFunction(MachineFunction &MF) {
              << " decline_infeasible=" << St.DeclineInfeasible
              << " decline_makespan=" << St.DeclineMakespan
              << " decline_imbalance=" << St.DeclineImbalance
+             << " decline_relay=" << St.DeclineRelay
+             << " pred_fork=" << St.PredFork
+             << " pred_import=" << St.PredImport
+             << " pred_fork_act=" << St.PredForkAct
+             << " pred_import_act=" << St.PredImportAct
+             << " agreed_remote=" << St.AgreedRemote
+             << " agreed_nonremote=" << St.AgreedNonRemote
              << " lane_fallback=" << St.LaneFallback
              << " remote_reads=" << St.RemoteReads
              << " imports=" << St.Imports
