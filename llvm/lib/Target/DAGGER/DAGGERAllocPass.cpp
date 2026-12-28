@@ -1469,17 +1469,38 @@ struct Allocator {
       for (auto &Consumers : ChainConsumers)
         for (int C : Consumers)
           Indeg[C]++;
-      std::set<std::pair<int, int>> Ready; // (head idx, chain)
+      // Section 16 fix 2: singleton rematerialisable exports
+      // colour last. They gain nothing from fiber identity (no
+      // follower; value exports to a hand or rematerialises), so
+      // under colour pressure they take released colours instead
+      // of forcing real chains into false chaining.
+      auto deferSingleton = [&](int I) {
+        Chain &Ch = S.Chains[I];
+        if (Ch.Nodes.size() != 1)
+          return 0;
+        Node &N = S.Nodes[Ch.Nodes.front()];
+        if (!N.Dst.isValid() || !nodeRematable(S, N))
+          return 0;
+        int Vi = valueIdx(S, N.Dst);
+        if (Vi < 0)
+          return 0;
+        Value &V = S.Values[Vi];
+        return (V.LiveOut || V.ExitUse || V.CrossIdx >= 0) ? 1 : 0;
+      };
+      // (defer, head idx, chain)
+      std::set<std::tuple<int, int, int>> Ready;
       for (int I = 0, E = S.Chains.size(); I < E; ++I)
         if (Indeg[I] == 0)
-          Ready.insert({S.Nodes[S.Chains[I].Nodes.front()].Idx, I});
+          Ready.insert({deferSingleton(I),
+                        S.Nodes[S.Chains[I].Nodes.front()].Idx, I});
       while (!Ready.empty()) {
-        int I = Ready.begin()->second;
+        int I = std::get<2>(*Ready.begin());
         Ready.erase(Ready.begin());
         ColourOrder.push_back(I);
         for (int C : ChainConsumers[I])
           if (--Indeg[C] == 0)
-            Ready.insert({S.Nodes[S.Chains[C].Nodes.front()].Idx, C});
+            Ready.insert({deferSingleton(C),
+                          S.Nodes[S.Chains[C].Nodes.front()].Idx, C});
       }
       // Data cycles cannot occur in a segment DAG; append any residue
       // in head order so colouring remains total.
@@ -1497,18 +1518,43 @@ struct Allocator {
       Node &TailNode = S.Nodes[Ch.Nodes.back()];
       if (TailNode.Dst.isValid()) {
         int TVi = valueIdx(S, TailNode.Dst);
-        if (TVi >= 0 && (S.Values[TVi].ExitUse || S.Values[TVi].LiveOut))
-          TailIdx = int(S.Nodes.size()) + 1;
+        if (TVi >= 0 && (S.Values[TVi].ExitUse || S.Values[TVi].LiveOut)) {
+          // Section 16 fix 1: hold the colour to segment end only
+          // when the tail stays fiber-resident. A tail that exports
+          // to a hand (cross-fiber consumer, agreed hand residence,
+          // or join back from a non-zero lane -- the assignHands
+          // NeedsExport predicate) is safe in the hand once its
+          // producing write lands, so the colour releases at the
+          // tail node. Holding exported tails inflated colour
+          // demand (singleton constant exports, section 15.2).
+          Value &TV = S.Values[TVi];
+          bool Exports = TV.CrossIdx >= 0 &&
+                         Cross[TV.CrossIdx].Res == CrossVal::HandRes;
+          if (Ch.Lane != 0)
+            Exports = true;
+          for (int C : TV.Consumers)
+            if (!S.Nodes[C].Dropped &&
+                S.Nodes[C].ChainPred != TailNode.Idx)
+              Exports = true;
+          if (!Exports)
+            TailIdx = int(S.Nodes.size()) + 1;
+        }
       }
       int LaneBase = Ch.Lane * int(FiberBudget);
       int Best = -1;
-      for (unsigned C = 0; C < FiberBudget; ++C)
+      // Prefer a never-used colour over reusing a released one:
+      // reuse adds a PrevOnColour sequencing edge, so under an
+      // ample budget fresh colours preserve the parallelism the
+      // old segment-end hold forced; released colours are taken
+      // only when no fresh colour remains (section 16).
+      for (unsigned C = 0; C < FiberBudget && Best < 0; ++C)
+        if (ColourChain[LaneBase + C] < 0)
+          Best = int(C);
+      for (unsigned C = 0; C < FiberBudget && Best < 0; ++C)
         if (ColourTail[LaneBase + C] < HeadIdx &&
             !(ColourChain[LaneBase + C] >= 0 &&
-              reaches(I, ColourChain[LaneBase + C]))) {
+              reaches(I, ColourChain[LaneBase + C])))
           Best = int(C);
-          break;
-        }
       if (Best < 0) {
         // Budget exhausted: false-chain onto the colour whose chain
         // ends earliest, skipping colours whose previous chain
@@ -1595,6 +1641,35 @@ struct Allocator {
         V.Hand = 0;
         V.HandLane = ProdLane;
         St.Hand0Exports++;
+      }
+    }
+    // Section 16 fix 3: a chain tail read at exit establishment
+    // whose colour a later chain reuses must export to a hand;
+    // otherwise the reuse clobbers the fiber register before
+    // establishment reads it (the section 15.2 checker failure
+    // at >=3 false-chain reuses). Export makes reuse sound at
+    // any reuse count instead of falling back the whole block.
+    {
+      std::set<int> ReusedChains;
+      for (Chain &Ch : S.Chains)
+        if (Ch.PrevOnColour >= 0)
+          ReusedChains.insert(Ch.PrevOnColour);
+      for (int Ci : ReusedChains) {
+        Chain &Ch = S.Chains[Ci];
+        Node &Tail = S.Nodes[Ch.Nodes.back()];
+        if (!Tail.Dst.isValid())
+          continue;
+        int Vi = valueIdx(S, Tail.Dst);
+        if (Vi < 0)
+          continue;
+        Value &V = S.Values[Vi];
+        if ((V.ExitUse || V.LiveOut) && !V.NeedsExport &&
+            V.Producer >= 0) {
+          V.NeedsExport = true;
+          V.ExportLane = nodeLane(S, S.Nodes[V.Producer]);
+          St.ChainLocal--;
+          St.Exports++;
+        }
       }
     }
     // Greedy by live-interval length, minimising overlapping writes
@@ -2215,7 +2290,10 @@ struct Allocator {
       for (int H : lim().FreeHands) {
         if (Forbidden.count(H))
           continue;
-        for (int D = 0; D <= 15; ++D) {
+        // Section 16: cap agreed distance by reach; searching
+        // 0..15 uncapped emitted distances the encoder rejects
+        // below reach=8 (section 15.1). No slot -> homed below.
+        for (int D = 0; D <= std::min(15, reachMax()); ++D) {
           int Cost = D * 16;
           bool Collision = false;
           for (CrossVal &Other : Cross) {
@@ -4765,6 +4843,13 @@ struct Scheduler {
         if (needsSlotStore(S.Values[Vi]) &&
             !S.Values[Vi].NeedsExport && !LiveOutStored.count(Vi))
           return false;
+        // Fiber-resident exit tail: reuse would clobber it before
+        // establishment. assignHands force-exports such tails
+        // (section 16 fix 3), so this is a safety gate only.
+        if ((S.Values[Vi].ExitUse || S.Values[Vi].LiveOut) &&
+            !S.Values[Vi].NeedsExport &&
+            !LiveOutStored.count(Vi))
+          return false;
       }
       return true;
     };
@@ -4987,8 +5072,14 @@ struct Scheduler {
           if (PA != PB)
             return PB;
         }
-        int UA = A.Slack <= 16 ? A.Slack : INT_MAX;
-        int UB = B.Slack <= 16 ? B.Slack : INT_MAX;
+        // Section 16: urgency threshold scales with reach. The
+        // absolute 16 made every value permanently urgent at
+        // reach<=16 (reachMax=15), degenerating order to
+        // expiry-first (section 15.1). Half of reachMax, capped
+        // at the historical 16, floored at 1.
+        int Urgent = lim().Exp ? std::min(16, std::max(1, reachMax() / 2)) : 16;
+        int UA = A.Slack <= Urgent ? A.Slack : INT_MAX;
+        int UB = B.Slack <= Urgent ? B.Slack : INT_MAX;
         if (UA != UB) return UA < UB;
         if (A.Level != B.Level) return A.Level < B.Level;
         if (A.Height != B.Height) return A.Height > B.Height;
@@ -9377,14 +9468,24 @@ bool DAGGERAllocPass::runOnMachineFunction(MachineFunction &MF) {
             HomedAny = true;
           }
         };
-        for (int Ci : S.LiveInCV)
-          tryHome(Ci);
-        for (int Ci : S.LiveOutCV)
-          tryHome(Ci);
+        // Section 16 fix 3 (graceful fallback): home in stages
+        // -- values produced in / exiting this segment first,
+        // then the remaining touching values -- so a partial
+        // allocation survives instead of homing everything and
+        // then falling back the whole block.
         for (ExitTarget &T : S.ExitTargets)
           tryHome(T.Cross);
         for (Value &V : S.Values)
-          tryHome(V.CrossIdx);
+          if (V.Producer >= 0)
+            tryHome(V.CrossIdx);
+        if (!HomedAny) {
+          for (int Ci : S.LiveInCV)
+            tryHome(Ci);
+          for (int Ci : S.LiveOutCV)
+            tryHome(Ci);
+          for (Value &V : S.Values)
+            tryHome(V.CrossIdx);
+        }
         if (HomedAny) {
           CumulativeValueFallback++;
           return;
